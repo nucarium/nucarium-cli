@@ -79,7 +79,9 @@ into remote-tracking refs so that fetching never rewrites a branch a session
 has checked out, and records the remote's default branch. It prints one entry
 in the shape `nucleate available` uses, `{ "repo", "label", "bare" }`, with
 `"already_present"`: cloning a repo that is already there, however its owner
-and name are capitalised, finds it and changes nothing in it.
+and name are capitalised, finds it, keeps `<url>` as its address, and changes
+nothing else. A repo with no GitHub owner is the same repo only when cloned
+from the address kept for it, or when none is kept.
 
 `<url>` is an address git reaches over https or ssh: `https://…`, `ssh://…` or
 `git@host:path`. A folder on this machine, a `file://` address, `git://`,
@@ -88,13 +90,17 @@ and nothing is made: see [Git in session repos](#git-in-session-repos).
 
 The address is kept, apart from the repo, in `~/.config/nucleated/remotes/`.
 Every fetch and push `nucleate` and the daemon make for the repo goes there,
-whatever the repo's config says later. The first housekeeping run over a
-nucleus keeps, for each repo already there, the address its config has then.
-A repo the check refuses then keeps the address its config has the first
-time the check takes it. After that run, a repo `nucleate clone` did not make
-has no address, and is never fetched or pushed; `nucleate clone <url>` of it
-keeps `<url>` as its address. In a nucleus the daemon does not run, each
-repo keeps the address its config has when it is first fetched. A repo moved
+whatever the repo's config says later. The first time the daemon looks at a
+nucleus, it keeps, for each repo already there, the address its config has
+then, if the check takes both (with `vetting = "report"`, a repo the check
+refuses only for a key in its config keeps it too). After that, a repo with no address kept, one
+the check refused then or one made since by anything but `nucleate clone`,
+is never fetched or pushed, and says `no remote is kept for <repo>: clone it
+again with nucleate clone and its address`; `nucleate clone <url>` of it
+keeps `<url>` as its address. In a nucleus the daemon does not run,
+`nucleate` keeps for each repo the address its config has when a command you
+run first fetches it; `nucleate mcp`, `nucleate hook-create` and `nucleate
+hook-remove`, which a session's agent starts, keep none. A repo moved
 to its owner folder keeps its address. In a container, no address is kept:
 fetches and pushes go to the repo's `origin`.
 To move a repo to another address, remove it and clone it again.
@@ -383,8 +389,10 @@ own, with no one else in it. Until then it keeps the config it had, or does
 not start. `nucleated init` writes it mode 600. No request `nucleated` makes
 to Watch, GitHub or `[notify]`, and no fetch or push it has git make over
 https, goes through a proxy unless the config's `proxy` names one:
-`HTTPS_PROXY` and its kin are not read for them. `nucleate` uses the proxy
-its environment names.
+`HTTPS_PROXY` and its kin, and a proxy your own git config names, as
+`http.proxy` or for one address as `http.<url>.proxy`, are not read for them. Git is given the config's proxy in its environment, never
+on its command line, where any process could read a password in it.
+`nucleate` uses the proxy its environment names.
 
 ## nucleated
 
@@ -1506,8 +1514,10 @@ there:
   `core.logallrefupdates`, `core.ignorecase`, `core.precomposeunicode`,
   `core.hooksPath`, `remote.<name>.url`, `remote.<name>.fetch`,
   `branch.<name>.remote`, `branch.<name>.merge`,
-  `branch.<name>.vscode-merge-base`, `extensions.worktreeConfig`, and any
-  `gc.<key>` set to a number. These are what `git clone`, `git worktree add`
+  `branch.<name>.vscode-merge-base`, `extensions.worktreeConfig`, any
+  `gc.<key>` set to a number, and `filter.lfs.clean`, `filter.lfs.smudge`,
+  `filter.lfs.process` and `filter.lfs.required` set to what `git lfs
+  install` writes. These are what `git clone`, `git worktree add`, `git lfs`
   and `nucleate` write, and the branch keys `nucleate hook-create` adds for
   each session. A `remote.<name>.url` must be an address git reaches over
   https or ssh (`https://…`, `ssh://…`, `git@host:path`; `http://` only to
@@ -1515,9 +1525,17 @@ there:
   folder's hooks and lets a fetch read any repo on the box, ssh to this
   machine does the same, and `ext::` and the like name a program outright.
   Fetches and pushes go to the address kept for the repo when it was cloned
-  (see [Layout](#layout)), not to the one in its config. A repo's `credential.*` and `url.*.insteadOf` are not on the
-  list: a fetch uses the agent user's own credential helper and rewrites, from
-  the global config below, and never a repo's. Where a `github_token_file` is
+  (see [Layout](#layout)), not to the one in its config. A repo's `credential.*`, `url.*`
+  and `http.*` are not on the list: a fetch uses the agent user's own
+  credential helper and `url.*.insteadOf` rewrites, from the global config
+  below, and never a repo's. Git is given the kept address as a remote named
+  for that one fetch or push, so no remote in a repo's config named as the
+  address is read in its place. Just before each fetch or push, git is asked
+  where the kept address leads from the repo; if that is not where the
+  `url.*.insteadOf` of the global config below leads it for that repo,
+  nothing is fetched or pushed. A push is given
+  the kept address as its push address too, so `pushInsteadOf` does not
+  change where it goes. Where a `github_token_file` is
   set, the helper for `https://github.com` is replaced on the command line by
   one that reads that file; only the file's path is on the command line.
 - It refuses a repo whose git folder holds a link anywhere in it but among
@@ -1561,8 +1579,10 @@ there:
 - It also gives, on the command line, `core.sshCommand`, `core.askPass`,
   `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`,
   `push.recurseSubmodules` and `submodule.recurse` the values your global
-  config gives them for that repo, `includeIf` sections included (or git's
-  defaults), and empties git's list of credential helpers before putting back
+  config gives them for that repo, `include` and `includeIf "gitdir:…"`
+  sections included, but not a file an `includeIf` of any other kind brings
+  in, such as `onbranch:` or `hasconfig:`, which hold by what a session can
+  set (or git's defaults), and empties git's list of credential helpers before putting back
   the ones your global config names for it. A repo's
   own settings for these never count, even if git reads them.
 - It starts git with none of its caller's environment but `PATH`, `HOME`,
@@ -1577,8 +1597,9 @@ there:
   over one environment stop after 10 minutes in all, and a host that runs out
   of time is not tried again in that job, so a remote that never answers
   holds up no other environment for long.
-- An ssh address whose name is this machine when the daemon looks it up is
-  refused when it is fetched or pushed.
+- An ssh address is looked up when it is cloned, fetched or pushed, and
+  refused if it cannot be, or if any address it has is this machine's: a
+  loopback, link-local or unspecified address, or one of its own.
 
 `nucleate` always enforces the check; `vetting` in the daemon's config does
 not change it. A command that would run git in a refused repo fails with
@@ -1608,6 +1629,7 @@ does not.
 
 **Checking a box before enforcing.** A repo set up by hand or by another tool
 may hold a key that is not on the list (`submodule.*`, `pull.rebase`, `lfs.*`,
+a filter other than git-lfs's,
 a `core.hooksPath` set by husky alongside something else). To find out without
 the daemon refusing anything (`nucleate` refuses such a repo either way):
 

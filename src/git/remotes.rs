@@ -7,15 +7,14 @@
 //! config folder, which a session's sandbox can neither read nor write, and
 //! which, unlike the state folder, may hold a path and an address.
 //!
-//! A record is written when `nucleate clone` makes the repository. The
-//! repositories already in a nucleus when the daemon first looks at it are
-//! learned once, from their config, by its sweep ([`Remotes::adopt`]),
-//! which then marks that nucleus done; after that, a repository there with
-//! no record has no remote, whatever its config says. One a session made
-//! itself is never given one. One the sweep could not learn then, refused
-//! by the check, say, is noted as waiting, and learns its remote from its
-//! config the first time it passes the check, as long as it is still the
-//! same folder.
+//! A record is written when `nucleate clone` makes the repository, and in
+//! place of any there when `nucleate clone` is given the address of one
+//! already there. The repositories already in a nucleus the daemon runs are
+//! learned once, from their config, by the first sweep of it the daemon
+//! makes ([`Remotes::adopt`] marks it done); after that, a repository there
+//! with no record has no remote, whatever its config says, until `nucleate
+//! clone` is given its address. One a session made itself is never given
+//! one, and nor is one the sweep could not learn, refused by the check, say.
 //!
 //! A repository moved to another folder (to its owner's) is the same folder
 //! on disk: its record follows it there.
@@ -39,7 +38,8 @@ pub(crate) struct Remotes {
 struct Record {
     /// The repository's git folder, resolved: what the record is of.
     repo: PathBuf,
-    /// None while the repository waits to learn its remote from its config.
+    /// None in a record an earlier version left for a repository it would
+    /// learn the remote of later: that is no remote.
     #[serde(default)]
     url: Option<String>,
     /// The folder itself, which a move does not change.
@@ -76,15 +76,6 @@ fn identity(repo: &Path) -> Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
-/// What is kept for a repository.
-enum Kept {
-    /// Its remote.
-    At(String),
-    /// Nothing yet: it learns its remote from its config once it passes the
-    /// check, while it is still this folder.
-    Waiting { dev: u64, ino: u64 },
-}
-
 impl Remotes {
     pub(crate) fn at(dir: PathBuf) -> Remotes {
         Remotes { dir }
@@ -106,28 +97,22 @@ impl Remotes {
             .context("reading the remote kept for a repo")
     }
 
-    /// What is kept for `repo`, a resolved git folder, if anything is.
-    fn read(&self, folder: &Dir, repo: &Path) -> Result<Option<Kept>> {
+    /// The remote kept for `repo`, a resolved git folder, if one is.
+    fn read(&self, folder: &Dir, repo: &Path) -> Result<Option<String>> {
         let Some(record) = Self::read_record(folder, &name_of(repo))? else {
             return Ok(None);
         };
         if record.repo != repo {
             bail!("the remote kept for {} is another repo's", repo.display());
         }
-        Ok(Some(match record.url {
-            Some(url) => Kept::At(url),
-            None => Kept::Waiting {
-                dev: record.dev,
-                ino: record.ino,
-            },
-        }))
+        Ok(record.url)
     }
 
-    fn bytes(repo: &Path, url: Option<&str>) -> Result<Vec<u8>> {
+    fn bytes(repo: &Path, url: &str) -> Result<Vec<u8>> {
         let (dev, ino) = identity(repo)?;
         Ok(serde_json::to_vec(&Record {
             repo: repo.to_path_buf(),
-            url: url.map(str::to_string),
+            url: Some(url.to_string()),
             dev,
             ino,
         })?)
@@ -135,7 +120,7 @@ impl Remotes {
 
     /// The record of a repository that was at another path and is now at
     /// `repo`, the same folder, moved: kept under its new path from now on.
-    fn moved_here(&self, folder: &Dir, repo: &Path) -> Result<Option<Kept>> {
+    fn moved_here(&self, folder: &Dir, repo: &Path) -> Result<Option<String>> {
         let here = identity(repo)?;
         let names = folder.names(MAX_RECORDS + 1);
         if names.len() > MAX_RECORDS {
@@ -145,13 +130,14 @@ impl Remotes {
             let Ok(Some(record)) = Self::read_record(folder, name) else {
                 continue;
             };
+            let Some(url) = record.url else {
+                continue;
+            };
             let still_there = identity(&record.repo).is_ok_and(|there| there == here);
             if (record.dev, record.ino) != here || record.repo == repo || still_there {
                 continue;
             }
-            return match folder
-                .create_new(&name_of(repo), &Self::bytes(repo, record.url.as_deref())?)
-            {
+            return match folder.create_new(&name_of(repo), &Self::bytes(repo, &url)?) {
                 Ok(()) => {
                     let _ = folder.unlink(name);
                     self.read(folder, repo)
@@ -166,7 +152,7 @@ impl Remotes {
     }
 
     /// What is kept for `repo`, here or under the path it was moved from.
-    fn kept(&self, folder: &Dir, repo: &Path) -> Result<Option<Kept>> {
+    fn kept(&self, folder: &Dir, repo: &Path) -> Result<Option<String>> {
         match self.read(folder, repo)? {
             Some(kept) => Ok(Some(kept)),
             None => self.moved_here(folder, repo),
@@ -174,11 +160,9 @@ impl Remotes {
     }
 
     /// The remote kept for `repo`, a resolved git folder. A repository with
-    /// none gets `first()` kept as its remote while `may_learn` (its nucleus
-    /// has not been swept), or while it waits to learn one and is still the
-    /// folder that waits; otherwise it has none. Of two callers keeping one
-    /// at once for a repository with no record, the first to write it wins,
-    /// and both get that one.
+    /// none gets `first()` kept as its remote while `may_learn`; otherwise it
+    /// has none. Of two callers keeping one at once for a repository with no
+    /// record, the first to write it wins, and both get that one.
     pub(crate) fn get_or_learn(
         &self,
         repo: &Path,
@@ -186,77 +170,61 @@ impl Remotes {
         first: impl FnOnce() -> Result<String>,
     ) -> Result<String> {
         let folder = self.folder()?;
-        match self.kept(&folder, repo)? {
-            Some(Kept::At(url)) => Ok(url),
-            Some(Kept::Waiting { dev, ino }) => {
-                if identity(repo)? != (dev, ino) {
-                    bail!(none_kept(repo));
-                }
-                let url = first()?;
-                folder
-                    .replace(&name_of(repo), &Self::bytes(repo, Some(&url))?)
-                    .context("keeping the remote of a repo")?;
-                Ok(url)
-            }
-            None if !may_learn => bail!(none_kept(repo)),
-            None => {
-                let url = first()?;
-                match folder.create_new(&name_of(repo), &Self::bytes(repo, Some(&url))?) {
-                    Ok(()) => Ok(url),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        match self.read(&folder, repo)? {
-                            Some(Kept::At(url)) => Ok(url),
-                            _ => bail!(none_kept(repo)),
-                        }
-                    }
-                    Err(error) => Err(error).context("keeping the remote of a repo"),
-                }
-            }
+        if let Some(url) = self.kept(&folder, repo)? {
+            return Ok(url);
+        }
+        if !may_learn {
+            bail!(none_kept(repo));
+        }
+        let url = first()?;
+        match self.keep_new(&folder, repo, &url)? {
+            true => Ok(url),
+            false => self
+                .read(&folder, repo)?
+                .ok_or_else(|| anyhow::anyhow!(none_kept(repo))),
         }
     }
 
-    /// Keep `url` as the remote of `repo` from now on, in place of any kept
-    /// before: for a repository just made, at a path an earlier one may
-    /// have had.
-    pub(crate) fn keep(&self, repo: &Path, url: &str) -> Result<()> {
-        self.folder()?
-            .replace(&name_of(repo), &Self::bytes(repo, Some(url))?)
-            .context("keeping the remote of a repo")
-    }
-
-    /// Keep `url` as the remote of `repo` if it has none: for one cloned
-    /// again from where it is already. True if it was kept; false if the
-    /// repository already had one, which it keeps.
-    pub(crate) fn keep_if_none(&self, repo: &Path, url: &str) -> Result<bool> {
-        let folder = self.folder()?;
-        match self.kept(&folder, repo)? {
-            Some(Kept::At(_)) => Ok(false),
-            Some(Kept::Waiting { .. }) => {
+    /// Write `url` as the remote of `repo` if it has no record, or one with
+    /// no remote in it. False if another wrote one first.
+    fn keep_new(&self, folder: &Dir, repo: &Path, url: &str) -> Result<bool> {
+        let bytes = Self::bytes(repo, url)?;
+        match folder.create_new(&name_of(repo), &bytes) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if self.read(folder, repo)?.is_some() {
+                    return Ok(false);
+                }
                 folder
-                    .replace(&name_of(repo), &Self::bytes(repo, Some(url))?)
+                    .replace(&name_of(repo), &bytes)
                     .context("keeping the remote of a repo")?;
                 Ok(true)
             }
-            None => match folder.create_new(&name_of(repo), &Self::bytes(repo, Some(url))?) {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(error) => Err(error).context("keeping the remote of a repo"),
-            },
+            Err(error) => Err(error).context("keeping the remote of a repo"),
         }
     }
 
-    /// Note `repo`, a resolved git folder with nothing kept, as waiting to
-    /// learn its remote: the sweep found it and could not learn it then.
-    pub(crate) fn wait(&self, repo: &Path) -> Result<()> {
+    /// The remote kept for `repo`, a resolved git folder, if one is.
+    pub(crate) fn get(&self, repo: &Path) -> Result<Option<String>> {
+        self.kept(&self.folder()?, repo)
+    }
+
+    /// Keep `url` as the remote of `repo` from now on, in place of any kept
+    /// before: for a repository `nucleate clone` was given the address of.
+    pub(crate) fn keep(&self, repo: &Path, url: &str) -> Result<()> {
+        self.folder()?
+            .replace(&name_of(repo), &Self::bytes(repo, url)?)
+            .context("keeping the remote of a repo")
+    }
+
+    /// Keep `url` as the remote of `repo` if it has none. True if it was
+    /// kept; false if the repository already had one, which it keeps.
+    pub(crate) fn keep_if_none(&self, repo: &Path, url: &str) -> Result<bool> {
         let folder = self.folder()?;
         if self.kept(&folder, repo)?.is_some() {
-            return Ok(());
+            return Ok(false);
         }
-        match folder.create_new(&name_of(repo), &Self::bytes(repo, None)?) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(error).context("keeping the remote of a repo"),
-        }
+        self.keep_new(&folder, repo, url)
     }
 
     /// True once [`Remotes::adopt`] has run for the nucleus whose repos
@@ -271,8 +239,8 @@ impl Remotes {
 
     /// Learn no more remotes from the config of a repository in `nucleus`,
     /// a resolved repos folder: from now on only `nucleate clone` keeps one
-    /// there, and a repository noted as waiting learns its own. For after
-    /// every repository already there has been looked at once.
+    /// there. For after every repository already there has been looked at
+    /// once.
     pub(crate) fn adopt(&self, nucleus: &Path) -> Result<()> {
         let text = nucleus
             .to_str()
@@ -377,44 +345,39 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_repo_learns_its_remote_later_while_it_is_the_same_folder() {
+    fn a_record_with_no_remote_in_it_is_no_remote() {
         let dir = tempfile::tempdir().unwrap();
         let remotes = Remotes::at(dir.path().join("remotes"));
         let repo = dir.path().join("web.git");
         std::fs::create_dir(&repo).unwrap();
-        remotes.wait(&repo).unwrap();
-        let learned = remotes
-            .get_or_learn(
-                &repo,
-                false,
-                || Ok("https://github.com/octo/web.git".into()),
-            )
+        // As an earlier version left one it would learn later.
+        remotes
+            .keep(&repo, "https://github.com/octo/web.git")
             .unwrap();
-        assert_eq!(learned, "https://github.com/octo/web.git");
-        // Learned once: later its config does not count.
-        let later = remotes
-            .get_or_learn(&repo, false, || unreachable!())
-            .unwrap();
-        assert_eq!(later, "https://github.com/octo/web.git");
-        // Waiting is never noted over a remote already kept.
-        remotes.wait(&repo).unwrap();
-        let still = remotes
-            .get_or_learn(&repo, false, || unreachable!())
-            .unwrap();
-        assert_eq!(still, "https://github.com/octo/web.git");
-
-        // Another folder put where a waiting one was learns nothing.
-        let api = dir.path().join("api.git");
-        std::fs::create_dir(&api).unwrap();
-        remotes.wait(&api).unwrap();
-        std::fs::create_dir(dir.path().join("spare")).unwrap();
-        std::fs::remove_dir(&api).unwrap();
-        std::fs::rename(dir.path().join("spare"), &api).unwrap();
+        let file = std::fs::read_dir(dir.path().join("remotes"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&text).unwrap();
+        record["url"] = serde_json::Value::Null;
+        std::fs::write(&file, record.to_string()).unwrap();
+        // It learns nothing from its config.
         assert!(remotes
-            .get_or_learn(&api, false, || Ok(
-                "https://elsewhere.example/api.git".into()
+            .get_or_learn(&repo, false, || Ok(
+                "https://elsewhere.example/web.git".into()
             ))
             .is_err());
+        // Cloning it keeps the address given.
+        assert!(remotes
+            .keep_if_none(&repo, "https://github.com/octo/web.git")
+            .unwrap());
+        let kept = remotes
+            .get_or_learn(&repo, false, || unreachable!())
+            .unwrap();
+        assert_eq!(kept, "https://github.com/octo/web.git");
     }
 
     #[test]
@@ -433,17 +396,6 @@ mod tests {
             .get_or_learn(&repo, false, || unreachable!())
             .unwrap();
         assert_eq!(kept, "https://github.com/octo/web.git");
-        // One waiting to learn takes the address it is cloned from.
-        let api = dir.path().join("api.git");
-        std::fs::create_dir(&api).unwrap();
-        remotes.wait(&api).unwrap();
-        assert!(remotes
-            .keep_if_none(&api, "https://github.com/octo/api.git")
-            .unwrap());
-        let kept = remotes
-            .get_or_learn(&api, false, || unreachable!())
-            .unwrap();
-        assert_eq!(kept, "https://github.com/octo/api.git");
     }
 
     #[test]

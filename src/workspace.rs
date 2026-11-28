@@ -532,6 +532,13 @@ impl Workspace {
         self
     }
 
+    /// Learn no repo's remote from its config: for what a session's agent
+    /// starts, which may have set that config ([`git::Git::learning_no_remotes`]).
+    pub fn learning_no_remotes(mut self) -> Self {
+        self.git = self.git.learning_no_remotes();
+        self
+    }
+
     pub fn git(&self) -> &git::Git {
         &self.git
     }
@@ -879,10 +886,12 @@ impl Workspace {
             bail!("cannot name a repo {name:?} from {url:?}; pass --name");
         }
         // Only from an address the check takes, said here rather than by
-        // refusing the repo once it is made: a folder on this machine is none.
-        if !git::remote_address(url) {
+        // refusing the repo once it is made: a folder on this machine is
+        // none, and nor is ssh to a host that could be this machine.
+        if !git::usable_remote(url) {
             bail!("cannot clone {url:?}: a repo is cloned from an https:// or ssh address");
         }
+        let by_owner = owner.is_some();
         let owner = owner.map_or_else(|| layout::owner_of(url), str::to_string);
         let label = layout::label(&owner, &name);
         if let Some(have) = self
@@ -891,11 +900,20 @@ impl Workspace {
             .find(|a| a.label.eq_ignore_ascii_case(&label))
         {
             // A GitHub repo is the same repo by its owner and name. One with
-            // no owner has only its name, so it must come from the same place.
-            if owner != layout::NO_OWNER || self.remote_url(&have.bare) == url {
-                // One with no address kept, made before addresses were kept,
-                // say, keeps this one from now on.
-                self.git.keep_remote_if_none(&have.bare, url)?;
+            // no owner has only its name, so it must come from the same
+            // place: the address kept for it, or, with none kept, any.
+            let same_place = || match self.git.kept_remote(&have.bare) {
+                Ok(kept) => kept.is_none_or(|kept| kept == url),
+                Err(_) => self.remote_url(&have.bare) == url,
+            };
+            if owner != layout::NO_OWNER || same_place() {
+                // `nucleate clone` keeps the address it is given, in place
+                // of any kept before. One fetched from GitHub for a session
+                // keeps one only where none is kept.
+                match by_owner {
+                    true => self.git.keep_remote_if_none(&have.bare, url).map(drop)?,
+                    false => self.git.keep_remote(&have.bare, url)?,
+                }
                 return Ok(Cloned {
                     repo: have,
                     already_present: true,
@@ -930,13 +948,16 @@ impl Workspace {
             })
             .and_then(|_| self.git.keep_remote(&bare, url))
             .and_then(|_| {
-                let fetch = [
+                // As every transfer names it, so that no remote of the
+                // repo's config named as the address is read in its place.
+                let named = git::Remote::At(url.to_string()).named()?;
+                let fetch = named.args(&[
                     "fetch",
                     "-q",
                     "--no-write-fetch-head",
-                    url,
+                    git::REMOTE,
                     transfer::BRANCHES,
-                ];
+                ]);
                 self.git.bare(&bare, &fetch)
             });
         if let Err(error) = fetched {
@@ -2369,6 +2390,24 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>(),
         }
+    }
+
+    #[test]
+    fn a_repo_is_never_cloned_by_ssh_from_a_host_that_could_be_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, _) = nucleus(&root);
+        for url in [
+            "ssh://agent@no-such-host.invalid/web.git",
+            "agent@no-such-host.invalid:web.git",
+        ] {
+            let error = workspace.clone(url, None).err().unwrap();
+            assert!(
+                format!("{error:#}").starts_with("cannot clone"),
+                "{url}: {error:#}"
+            );
+        }
+        assert!(workspace.available().unwrap().is_empty());
     }
 
     #[test]

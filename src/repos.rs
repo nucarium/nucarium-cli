@@ -65,7 +65,32 @@ pub(crate) fn nucleus(settings: &Settings, environment: &Environment) -> Nucleus
             vetting: settings.git_vetting,
             host: GitHub::new(config.github_api, config.github_token_file),
         }),
-        None => Nucleus::Host(Box::new(guarded(settings, environment, false))),
+        None => {
+            let workspace = guarded(settings, environment, false);
+            sweep(&workspace, environment);
+            Nucleus::Host(Box::new(workspace))
+        }
+    }
+}
+
+/// Learn, the first time the daemon looks at a nucleus on the host, the
+/// remote of each repository already there from its config
+/// ([`git::Git::adopt_remotes`]), before anything fetches or pushes there.
+/// A nucleus whose repositories cannot be listed now is swept next time,
+/// and said so in the log.
+fn sweep(workspace: &Workspace, environment: &Environment) {
+    let list = || -> anyhow::Result<Vec<PathBuf>> {
+        Ok(workspace
+            .available()?
+            .into_iter()
+            .map(|item| item.bare)
+            .collect())
+    };
+    if let Err(error) = workspace.git().adopt_remotes(list) {
+        eprintln!(
+            "nucleated: keeping the remotes of the repos in {}: {error:#}",
+            environment.root.display()
+        );
     }
 }
 
@@ -93,7 +118,9 @@ fn guarded(settings: &Settings, environment: &Environment, stopped_with_caller: 
     // host, it goes the way the daemon's own requests go.
     guarded = match stopped_with_caller {
         true => guarded.stopped_with_caller(),
-        false => guarded.through_proxy(settings.proxy.as_deref()),
+        false => guarded
+            .through_proxy(settings.proxy.as_deref())
+            .sweeping_remotes(),
     };
     // A driver in a container chooses its worktrees' repositories, but only
     // among the folders of the environments in that container, which is all

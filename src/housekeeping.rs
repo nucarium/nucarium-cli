@@ -132,31 +132,11 @@ pub(crate) fn merges_file(state_dir: &Path) -> PathBuf {
     state_dir.join("merged.json")
 }
 
-/// Learn, once per nucleus, the remote of each repository of this
-/// machine's nuclei on the host that has none kept: one made before remotes
-/// were kept, whose config names the address it was cloned from. After
-/// that, no repository's remote there is learned from its config, but for
-/// one that could not be learned then ([`git::Git::adopt_remotes`]). A
-/// nucleus whose repositories cannot be listed now is tried again next
-/// time, and said so in the log.
+/// Sweep each of this machine's nuclei on the host the daemon has not swept
+/// yet ([`repos::nucleus`] sweeps one the first time it is looked at).
 pub(crate) fn adopt_remotes(settings: &Settings) {
     for environment in one_per_nucleus(settings) {
-        let Nucleus::Host(workspace) = workspace(settings, environment) else {
-            continue;
-        };
-        let list = || -> Result<Vec<PathBuf>> {
-            Ok(workspace
-                .available()?
-                .into_iter()
-                .map(|item| item.bare)
-                .collect())
-        };
-        if let Err(error) = workspace.git().adopt_remotes(list) {
-            eprintln!(
-                "nucleated: keeping the remotes of the repos in {}: {error:#}",
-                environment.root.display()
-            );
-        }
+        drop(workspace(settings, environment));
     }
 }
 

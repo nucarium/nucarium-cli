@@ -212,7 +212,7 @@ fn repo_report<'a>(report: &'a Value, repo: &str) -> &'a Value {
 }
 
 #[test]
-fn a_repo_refused_when_first_seen_learns_its_remote_once_it_passes() {
+fn a_repo_only_reported_when_first_seen_keeps_the_remote_it_had() {
     let rig = Rig::new();
     rig.session("fix-login");
     // As a nucleate from before left it, with a setting the check refuses,
@@ -230,6 +230,36 @@ fn a_repo_refused_when_first_seen_learns_its_remote_once_it_passes() {
     assert_eq!(repo_report(&report, "web")["ok"], true, "{report}");
     let created = run(rig.nucleate().args(["create-session", "later", "web"]), "");
     assert!(created.status.success(), "{}", stderr(&created));
+}
+
+#[test]
+fn a_repo_refused_when_first_seen_has_no_remote_until_it_is_cloned_again() {
+    let rig = Rig::new();
+    rig.session("fix-login");
+    // As a nucleate from before left it, with a setting the check refuses.
+    let _ = fs::remove_dir_all(kept(&rig));
+    git(&rig.bare(), &["config", "pull.rebase", "true"]);
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "web")["ok"], false, "{report}");
+
+    // Put right, with its config sending it elsewhere first: it has none.
+    let (elsewhere, url) = elsewhere(&rig);
+    git(&rig.bare(), &["config", "--unset", "pull.rebase"]);
+    git(&rig.bare(), &["config", "remote.origin.url", &url]);
+    git(&elsewhere, &["branch", "planted"]);
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "web")["ok"], false, "{report}");
+    let fetched = git(&rig.bare(), &["for-each-ref", "refs/remotes/origin"]);
+    assert!(!fetched.contains("planted"), "{fetched}");
+
+    // Cloned again with its address, it has that one.
+    let cloned = run(rig.nucleate().args(["clone", &rig.remote()]), "");
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    assert_eq!(stdout_json(&cloned)["already_present"], true);
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "web")["ok"], true, "{report}");
+    let fetched = git(&rig.bare(), &["for-each-ref", "refs/remotes/origin"]);
+    assert!(!fetched.contains("planted"), "{fetched}");
 }
 
 #[test]
@@ -265,7 +295,7 @@ fn a_nucleus_the_daemon_does_not_run_learns_its_remotes_when_first_used() {
 }
 
 #[test]
-fn cloning_a_repo_again_keeps_the_address_of_one_that_has_none() {
+fn cloning_a_repo_again_keeps_the_address_it_is_given_where_it_is_the_same_repo() {
     let rig = Rig::new();
     // The daemon has seen the nucleus: a repo made after that, by hand, has
     // no address kept.
@@ -290,18 +320,74 @@ fn cloning_a_repo_again_keeps_the_address_of_one_that_has_none() {
     let report = housekeeping(&rig, &["refresh"]);
     assert_eq!(repo_report(&report, "api")["ok"], true, "{report}");
 
-    // Cloned again from somewhere else, it keeps the address it has.
+    // A config sending it elsewhere changes nothing.
     let (elsewhere, other_url) = elsewhere(&rig);
     git(&bare, &["config", "remote.origin.url", &other_url]);
-    let again = run(
-        rig.nucleate().args(["clone", &other_url, "--name", "api"]),
-        "",
-    );
-    assert!(again.status.success(), "{}", stderr(&again));
-    assert_eq!(stdout_json(&again)["already_present"], true);
     git(&elsewhere, &["branch", "planted"]);
     let report = housekeeping(&rig, &["refresh"]);
     assert_eq!(repo_report(&report, "api")["ok"], true, "{report}");
     let fetched = git(&bare, &["for-each-ref", "refs/remotes/origin"]);
     assert!(!fetched.contains("planted"), "{fetched}");
+
+    // A repo with no owner is the same repo only from the address kept for
+    // it: from anywhere else, it is another of the same name.
+    let again = run(
+        rig.nucleate().args(["clone", &other_url, "--name", "api"]),
+        "",
+    );
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("already available"),
+        "{}",
+        stderr(&again)
+    );
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "api")["ok"], true, "{report}");
+    let fetched = git(&bare, &["for-each-ref", "refs/remotes/origin"]);
+    assert!(!fetched.contains("planted"), "{fetched}");
+}
+
+#[test]
+fn a_sessions_agent_learns_no_remote_in_a_nucleus_the_daemon_does_not_run() {
+    let rig = Rig::new();
+    let other = rig.home.dir.join("client-b");
+    let nucleate = |args: &[&str], stdin: &str, dir: &Path| {
+        let mut command = rig.home.nucleate();
+        command
+            .current_dir(dir)
+            .arg("--root")
+            .arg(&other)
+            .args(args);
+        run(&mut command, stdin)
+    };
+    let made = nucleate(&["init"], "", &rig.home.dir);
+    assert!(made.status.success(), "{}", stderr(&made));
+    let cloned = nucleate(&["clone", &rig.remote()], "", &rig.home.dir);
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let created = nucleate(&["create-session", "s1"], "", &rig.home.dir);
+    assert!(created.status.success(), "{}", stderr(&created));
+    // As a nucleate from before left it: no address kept for the repo.
+    let _ = fs::remove_dir_all(kept(&rig));
+    // A session's agent points the repo elsewhere, then adds it.
+    let (elsewhere, other_url) = elsewhere(&rig);
+    git(&elsewhere, &["branch", "planted"]);
+    let bare = other.join(".repos").join("_").join("web.git");
+    git(&bare, &["config", "remote.origin.url", &other_url]);
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_repo","arguments":{"repo":"web"}}}"#,
+        "\n",
+    );
+    let session = other.join(".worktrees").join("s1");
+    let served = nucleate(&["mcp"], input, &session);
+    assert!(served.status.success(), "{}", stderr(&served));
+    let reply: Value = serde_json::from_slice(&served.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let fetched = git(&bare, &["for-each-ref", "refs/remotes/origin"]);
+    assert!(!fetched.contains("planted"), "{fetched}");
+    let learned = fs::read_dir(kept(&rig))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| fs::read_to_string(entry.path()).is_ok_and(|text| text.contains(&other_url)));
+    assert!(!learned);
 }

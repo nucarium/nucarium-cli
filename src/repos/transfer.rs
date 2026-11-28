@@ -9,7 +9,7 @@
 //! through it a token.
 
 use super::answer::Word;
-use crate::git::{Git, Output, Remote};
+use crate::git::{Git, Output, Remote, REMOTE};
 use anyhow::Result;
 use std::cell::RefCell;
 use std::path::Path;
@@ -135,16 +135,17 @@ pub fn fetch_all(git: &Git, bare: &Path, within: Duration) -> Result<Output> {
     let Some(within) = allowance(&remote, within) else {
         return Ok(timed_out());
     };
+    let named = remote.named()?;
     let fetched = git.try_bare_within(
         bare,
-        &[
+        &named.args(&[
             "fetch",
             "-q",
             "--prune",
             "--no-write-fetch-head",
-            remote.arg(),
+            REMOTE,
             BRANCHES,
-        ],
+        ]),
         within,
     )?;
     note(&remote, &fetched);
@@ -157,13 +158,8 @@ pub fn fetch_all(git: &Git, bare: &Path, within: Duration) -> Result<Output> {
 /// Fetch one `refspec` from the remote of the bare repo `bare`.
 pub fn fetch_one(git: &Git, bare: &Path, refspec: &str) -> Result<Output> {
     let remote = git.remote(bare)?;
-    let args = [
-        "fetch",
-        "-q",
-        "--no-write-fetch-head",
-        remote.arg(),
-        refspec,
-    ];
+    let named = remote.named()?;
+    let args = named.args(&["fetch", "-q", "--no-write-fetch-head", REMOTE, refspec]);
     let fetched = match BUDGET.with(|budget| budget.borrow().is_some()) {
         false => git.try_bare(bare, &args)?,
         true => match allowance(&remote, LIMIT) {
@@ -182,9 +178,12 @@ pub fn set_head(git: &Git, bare: &Path, remote: &Remote) {
     let Some(within) = allowance(remote, LIMIT) else {
         return;
     };
+    let Ok(named) = remote.named() else {
+        return;
+    };
     let Ok(listed) = git.try_bare_within(
         bare,
-        &["ls-remote", "--symref", remote.arg(), "HEAD"],
+        &named.args(&["ls-remote", "--symref", REMOTE, "HEAD"]),
         within,
     ) else {
         return;
@@ -249,30 +248,26 @@ pub fn push(git: &Git, worktree: &Path, args: &[&str], within: Option<Duration>)
             .collect();
         return run(&all);
     };
-    let mut random = [0u8; 16];
-    getrandom::fill(&mut random)?;
-    let name = format!(
-        "nucleated-{}",
-        random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
-    let url_setting = format!("remote.{name}.url={url}");
+    let named = Remote::At(url.clone()).named()?;
+    let name = &named.name;
+    // Given as its push address too, which `pushInsteadOf` does not
+    // rewrite: where it leads is then where a fetch of it leads, which
+    // [`Git::remote_of_tree`] has checked.
+    let push_setting = format!("remote.{name}.pushurl={url}");
     let fetch_setting = format!("remote.{name}.fetch={BRANCHES}");
-    let mut all = vec!["-c", &url_setting, "-c", &fetch_setting, "push"];
+    let mut all = named.args(&["-c", &push_setting, "-c", &fetch_setting, "push"]);
     let mut upstream = false;
-    let mut named = false;
+    let mut given = false;
     let mut refspecs = Vec::new();
     for arg in args {
         match *arg {
             "-u" | "--set-upstream" => upstream = true,
-            "origin" if !named => {
-                named = true;
-                all.push(&name);
+            "origin" if !given => {
+                given = true;
+                all.push(name);
             }
             "--" => all.push(arg),
-            _ if named => {
+            _ if given => {
                 refspecs.push(*arg);
                 all.push(arg);
             }

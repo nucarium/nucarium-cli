@@ -330,7 +330,7 @@ pub const TIMED_OUT: &str = "timed out";
 /// `git config --null --list` prints it: each [`PINNED`] key with the last
 /// value the config gives it, or its default, then every credential helper
 /// the config names, in its order.
-fn pinned_settings(listed: &str) -> Vec<OsString> {
+fn pinned_settings(listed: &str) -> Pins {
     let entries: Vec<(String, Option<&str>)> = listed
         .split('\0')
         .filter(|entry| !entry.is_empty())
@@ -358,7 +358,25 @@ fn pinned_settings(listed: &str) -> Vec<OsString> {
             settings.push(format!("{key}={value}").into());
         }
     }
-    settings
+    let mut rewrites: Vec<(String, Vec<String>)> = Vec::new();
+    for (key, value) in &entries {
+        let lower = key.to_ascii_lowercase();
+        let (Some(value), true, true) = (
+            value,
+            lower.starts_with("url."),
+            lower.ends_with(".insteadof"),
+        ) else {
+            continue;
+        };
+        let Some(base) = key.get("url.".len()..key.len() - ".insteadof".len()) else {
+            continue;
+        };
+        match rewrites.iter_mut().find(|(known, _)| known == base) {
+            Some((_, prefixes)) => prefixes.push(value.to_string()),
+            None => rewrites.push((base.to_string(), vec![value.to_string()])),
+        }
+    }
+    Pins { settings, rewrites }
 }
 
 /// True for a variable of the environment that names a proxy, or the
@@ -389,6 +407,11 @@ const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// unreadable.
 const MAX_ENTRIES: usize = 100_000;
 
+/// The most files of the user's global config, includes and all, that are
+/// looked through, and the most includes deep, as git goes.
+const MAX_INCLUDED: usize = 64;
+const MAX_INCLUDE_DEPTH: usize = 10;
+
 /// The most of a config file that is read. A real one is a few hundred bytes.
 const MAX_CONFIG: u64 = 1024 * 1024;
 /// The most a call given a time limit may print.
@@ -397,9 +420,29 @@ const CONFIG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The most of a worktree's `.git` file or a `commondir` that is read.
 const MAX_POINTER: u64 = 4096;
 
+/// The settings `git lfs install` writes for its filter, each with the one
+/// value it writes. A filter is a program git runs on every file it checks
+/// out or adds, so `filter.*` is taken with these values and no others.
+const GIT_LFS: [(&str, &str); 4] = [
+    ("clean", "git-lfs clean -- %f"),
+    ("smudge", "git-lfs smudge -- %f"),
+    ("process", "git-lfs filter-process"),
+    ("required", "true"),
+];
+
 /// True when one entry of a repository's config, as `git config --list`
 /// prints it, is on the allowlist.
 pub fn allowed(key: &str, value: Option<&str>) -> bool {
+    // Its subsection as written: git tells filters apart by case.
+    if let Some(name) = key
+        .split_once('.')
+        .filter(|(section, _)| section.eq_ignore_ascii_case("filter"))
+        .and_then(|(_, rest)| rest.strip_prefix("lfs."))
+    {
+        return GIT_LFS
+            .iter()
+            .any(|&(setting, wanted)| name.eq_ignore_ascii_case(setting) && value == Some(wanted));
+    }
     let key = key.to_ascii_lowercase();
     let Some((section, rest)) = key.split_once('.') else {
         return false;
@@ -476,18 +519,25 @@ fn this_machine(host: &str) -> bool {
     own_names().contains(&host)
 }
 
-/// True for an address that is this machine: a loopback, unspecified or
-/// `0.x.x.x` address, or one of `own`, an IPv4 one written as IPv6 alike.
+/// True for an address that is this machine, or may be: a loopback,
+/// unspecified, link-local or `0.x.x.x` address, or one of `own`, an IPv4
+/// one written as IPv6 alike.
 fn is_here(address: std::net::IpAddr, own: &[std::net::IpAddr]) -> bool {
     use std::net::IpAddr;
-    let address = match address {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+    let as_v4 = |address: IpAddr| match address {
+        IpAddr::V6(v6) => v6.to_ipv4().map_or(address, IpAddr::V4),
         v4 => v4,
+    };
+    let address = as_v4(address);
+    let link_local = match address {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
     };
     address.is_loopback()
         || address.is_unspecified()
+        || link_local
         || matches!(address, IpAddr::V4(v4) if v4.octets()[0] == 0)
-        || own.contains(&address)
+        || own.iter().any(|own| as_v4(*own) == address)
 }
 
 /// The addresses of this machine's own network interfaces.
@@ -539,19 +589,29 @@ pub fn host_of_remote(value: &str) -> Option<String> {
     Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
-/// True when an ssh remote's host is a name that resolves, now, to this
-/// machine. What it resolves to when ssh looks it up again may differ.
-fn ssh_resolves_here(url: &str) -> bool {
+/// True for an address a fetch or a push may go to now: one [`remote_address`]
+/// takes, and, by ssh, one whose host, looked up now, is none of this
+/// machine's addresses. A host that cannot be looked up is refused: what it
+/// is when ssh looks it up is not known. What ssh finds when it looks it up
+/// again may still differ.
+pub fn usable_remote(url: &str) -> bool {
     use std::net::ToSocketAddrs;
+    if !remote_address(url) {
+        return false;
+    }
     let ssh = url.starts_with("ssh://") || !url.contains("://");
     let Some(host) = host_of_remote(url).filter(|_| ssh) else {
-        return false;
+        return true;
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let own = own_addresses();
-    (host, 22)
-        .to_socket_addrs()
-        .is_ok_and(|mut found| found.any(|address| is_here(address.ip(), &own)))
+    match (host, 22).to_socket_addrs() {
+        Ok(found) => {
+            let found: Vec<_> = found.collect();
+            !found.is_empty() && !found.iter().any(|address| is_here(address.ip(), &own))
+        }
+        Err(_) => false,
+    }
 }
 
 /// An IPv4 address as the resolver reads one: one to four parts, each in
@@ -617,10 +677,12 @@ fn own_names() -> Vec<String> {
 /// it is a plain one: a name, or an IPv6 address in brackets. Neither it nor
 /// the user starts with `-`, which ssh would read as an option.
 fn host_of(rest: &str) -> Option<&str> {
-    // Up to whatever any reader of the address would end it at, and with
-    // nothing two readers could split differently.
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains(['\\', ' ']) {
+    // Up to the first `/`, where git ends it for ssh, with nothing in it
+    // that another reader ends it at instead: curl ends it at `?` or `#`,
+    // some readers at `\\`, and git decodes `%xx` in an ssh address before
+    // it looks for the host, so that `%2f` ends it too.
+    let authority = rest.split('/').next()?;
+    if authority.contains(['?', '#', '\\', ' ', '%']) {
         return None;
     }
     let host = match authority.rsplit_once('@') {
@@ -847,20 +909,61 @@ pub struct Guarded {
     /// credential helpers, for each repository's git folder, read the first
     /// time a call there needs it.
     pins: std::sync::Arc<std::sync::Mutex<PinsKnown>>,
+    /// What the user's global config and the files it brings in hold
+    /// ([`Guarded::user_config`]), found the first time it is needed.
+    user_config: std::sync::Arc<std::sync::OnceLock<UserConfig>>,
     /// Where each repository's remote is kept, out of the reach of the
     /// sessions that write the repository: fetches and pushes go there,
     /// whatever its config says. Nothing inside a container, whose
     /// repositories git runs in there.
     remotes: Option<remotes::Remotes>,
     /// For the daemon, the proxy its config names, if any: git then goes
-    /// through that one, and never through one the environment names.
+    /// through that one, and never through one the environment or the
+    /// user's own config names.
     /// Nothing for `nucleate`, where git takes the environment's. Boxed,
     /// as most callers have none.
     proxy: Option<Box<Option<String>>>,
+    /// Whether a repository with no remote kept learns the one its config
+    /// names while its nucleus has not been swept: for `nucleate`, run by
+    /// the person. The daemon learns one only in its sweep.
+    learns: bool,
 }
 
 /// The pins read so far, by the git folder they were read for.
-type PinsKnown = std::collections::BTreeMap<Option<PathBuf>, std::sync::Arc<Vec<OsString>>>;
+type PinsKnown = std::collections::BTreeMap<Option<PathBuf>, std::sync::Arc<Pins>>;
+
+/// What the user's own global config gives the calls in one repository
+/// ([`Guarded::pins`]).
+#[derive(Debug, Default)]
+struct Pins {
+    /// The settings given on the command line.
+    settings: Vec<OsString>,
+    /// Its address rewrites, `url.<base>.insteadOf`, as git takes them: each
+    /// base, in the order it first comes, with what it takes the place of.
+    rewrites: Vec<(String, Vec<String>)>,
+}
+
+impl Pins {
+    /// `url` as git rewrites it by [`Pins::rewrites`]: the longest prefix
+    /// any of them takes the place of, the first of those as long, gives
+    /// way to its base.
+    fn rewrite(&self, url: &str) -> String {
+        let mut longest: Option<(&str, &str)> = None;
+        for (base, prefixes) in &self.rewrites {
+            for prefix in prefixes {
+                if url.starts_with(prefix.as_str())
+                    && longest.is_none_or(|(_, best)| best.len() < prefix.len())
+                {
+                    longest = Some((base, prefix));
+                }
+            }
+        }
+        match longest {
+            Some((base, prefix)) => format!("{base}{}", &url[prefix.len()..]),
+            None => url.to_string(),
+        }
+    }
+}
 
 /// The most git folders whose pins are remembered at once.
 const MAX_PINS_KNOWN: usize = 1024;
@@ -961,9 +1064,19 @@ impl Guarded {
             stopped_with_caller: false,
             environment: std::env::vars_os().collect(),
             pins: Default::default(),
+            user_config: Default::default(),
             remotes: kept_remotes(),
             proxy: None,
+            learns: true,
         }
+    }
+
+    /// Learn a repository's remote from its config only in the sweep of its
+    /// nucleus ([`Git::adopt_remotes`]): the daemon's way. Elsewhere, one
+    /// with no remote kept has none.
+    pub fn sweeping_remotes(mut self) -> Guarded {
+        self.learns = false;
+        self
     }
 
     /// Keep the remotes of the repositories in `dir` ([`remotes_dir`]), in
@@ -1045,6 +1158,36 @@ impl Guarded {
     }
 
     fn command(&self) -> Command {
+        let mut command = self.unproxied();
+        // Given in the environment, which only this user can read, and not
+        // on the command line, which every process can: a proxy's address
+        // can hold a password. Empty, git uses no proxy, whatever the user's
+        // own config names. Given too for each address the user's config
+        // names a proxy for, which git would otherwise take over a plain
+        // `http.proxy`.
+        if let Some(proxy) = self.proxy.as_deref() {
+            let value = proxy.as_deref().unwrap_or_default();
+            let keys = std::iter::once("http.proxy".to_string()).chain(
+                self.user_config()
+                    .proxied
+                    .iter()
+                    .map(|address| format!("http.{address}.proxy")),
+            );
+            let mut count = 0;
+            for (at, key) in keys.enumerate() {
+                command
+                    .env(format!("GIT_CONFIG_KEY_{at}"), key)
+                    .env(format!("GIT_CONFIG_VALUE_{at}"), value);
+                count = at + 1;
+            }
+            command.env("GIT_CONFIG_COUNT", count.to_string());
+        }
+        command
+    }
+
+    /// Git as [`Guarded::command`] starts it, but for the proxy: for reading
+    /// the user's config, which reaches no network.
+    fn unproxied(&self) -> Command {
         let mut command = Command::new("git");
         command
             .env_clear()
@@ -1063,9 +1206,6 @@ impl Guarded {
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", ":")
             .env(NO_PROMPT.0, NO_PROMPT.1);
-        if let Some(Some(proxy)) = self.proxy.as_deref() {
-            command.arg("-c").arg(format!("http.proxy={proxy}"));
-        }
         command
     }
 
@@ -1075,8 +1215,9 @@ impl Guarded {
     /// otherwise have joined. Read from `/`, includes and all, once for each
     /// repository: an `includeIf "gitdir:…"` in the global config holds for
     /// the one the call runs in. Only the global config is read; the
-    /// repository's own is not.
-    fn pins(&self, pinned: Option<&Pinned>) -> std::sync::Arc<Vec<OsString>> {
+    /// repository's own is not, and what an include its state decides
+    /// brings in is left out ([`UserConfig::pinned_from`]).
+    fn pins(&self, pinned: Option<&Pinned>) -> std::sync::Arc<Pins> {
         let key = pinned.map(|pinned| pinned.git_dir.clone());
         let mut known = self
             .pins
@@ -1094,19 +1235,154 @@ impl Guarded {
             command.arg("--git-dir").arg(&pinned.git_dir);
         }
         command
-            .args(["config", "--includes", "--null", "--list", "--file"])
+            .args(["config", "--includes", "--show-origin", "--null", "--list"])
+            .arg("--file")
             .arg(&self.global);
         let listed = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
             .ok()
             .filter(|out| out.ok)
             .map(|out| out.stdout)
             .unwrap_or_default();
-        let pins = std::sync::Arc::new(pinned_settings(&String::from_utf8_lossy(&listed)));
+        // Each entry follows the file it is from. Only those from the files
+        // a repository's state cannot bring in are kept.
+        let from = &self.user_config().pinned_from;
+        let listed = String::from_utf8_lossy(&listed);
+        let mut parts = listed.split('\0');
+        let mut kept = Vec::new();
+        while let (Some(origin), Some(entry)) = (parts.next(), parts.next()) {
+            let file = origin
+                .strip_prefix("file:")
+                .map(|file| Path::new("/").join(file));
+            if file
+                .and_then(|file| file.canonicalize().ok())
+                .is_some_and(|file| from.contains(&file))
+            {
+                kept.push(entry);
+            }
+        }
+        let pins = std::sync::Arc::new(pinned_settings(&kept.join("\0")));
         if known.len() >= MAX_PINS_KNOWN {
             known.clear();
         }
         known.insert(key, pins.clone());
         pins
+    }
+
+    /// What the user's global config holds, found once by walking it and
+    /// every file it brings in, at any depth ([`UserConfig`]).
+    fn user_config(&self) -> &UserConfig {
+        self.user_config.get_or_init(|| {
+            let global = Path::new("/").join(&self.global);
+            let Ok(global) = global.canonicalize() else {
+                return UserConfig::default();
+            };
+            let home = self
+                .environment
+                .iter()
+                .find(|(name, _)| name == "HOME")
+                .map(|(_, value)| PathBuf::from(value));
+            let mut by_place = std::collections::BTreeSet::from([global.clone()]);
+            let mut by_state = std::collections::BTreeSet::new();
+            let mut proxied = std::collections::BTreeSet::new();
+            let mut doubt = false;
+            // Each file, and whether it is reached by way of a condition a
+            // repository's state decides.
+            let mut next = vec![(global.clone(), false, 0)];
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some((file, stated, depth)) = next.pop() {
+                if !seen.insert((file.clone(), stated)) || seen.len() > MAX_INCLUDED {
+                    doubt |= seen.len() > MAX_INCLUDED;
+                    continue;
+                }
+                if stated {
+                    by_state.insert(file.clone());
+                } else {
+                    by_place.insert(file.clone());
+                }
+                let read = self.read_user_file(&file, home.as_deref());
+                proxied.extend(read.proxied);
+                if depth >= MAX_INCLUDE_DEPTH {
+                    continue;
+                }
+                for (condition, target) in read.includes {
+                    let by_where = condition.as_deref().is_none_or(|condition| {
+                        let condition = condition.to_ascii_lowercase();
+                        condition.starts_with("gitdir:") || condition.starts_with("gitdir/i:")
+                    });
+                    match target {
+                        Some(target) => next.push((target, stated || !by_where, depth + 1)),
+                        None => doubt |= !by_where || stated,
+                    }
+                }
+            }
+            let pinned_from = match doubt {
+                true => std::collections::BTreeSet::from([global]),
+                false => by_place.difference(&by_state).cloned().collect(),
+            };
+            UserConfig {
+                pinned_from,
+                proxied,
+            }
+        })
+    }
+
+    /// What one file of the user's config holds, read alone.
+    fn read_user_file(&self, file: &Path, home: Option<&Path>) -> UserFile {
+        let mut command = self.unproxied();
+        command
+            .current_dir("/")
+            .args(["config", "--no-includes", "--null", "--list", "--file"])
+            .arg(file);
+        let Some(out) = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
+            .ok()
+            .filter(|out| out.ok)
+        else {
+            return UserFile {
+                includes: vec![(Some(String::new()), None)],
+                proxied: Vec::new(),
+            };
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut found = UserFile::default();
+        for entry in text.split('\0') {
+            let Some((key, value)) = entry.split_once('\n') else {
+                continue;
+            };
+            // `http.<address>.proxy`: git lower-cases the section and the
+            // name, and gives the address as it is written.
+            if let Some(address) = key
+                .strip_prefix("http.")
+                .and_then(|rest| rest.strip_suffix(".proxy"))
+            {
+                found.proxied.push(address.to_string());
+                continue;
+            }
+            let Some(rest) = key.strip_suffix(".path") else {
+                continue;
+            };
+            let condition = match rest.split_once('.') {
+                None if rest.eq_ignore_ascii_case("include") => None,
+                Some((section, condition)) if section.eq_ignore_ascii_case("includeif") => {
+                    Some(condition.to_string())
+                }
+                _ => continue,
+            };
+            let named = match value.strip_prefix("~/") {
+                Some(rest) => home.map(|home| home.join(rest)),
+                None if value.starts_with('~') || value.starts_with("%(") => None,
+                None => Some(file.parent().unwrap_or(Path::new("/")).join(value)),
+            };
+            let target = match named {
+                Some(named) => match named.canonicalize() {
+                    Ok(target) => Some(target),
+                    // Not there: git brings in nothing from it.
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            found.includes.push((condition, target));
+        }
+        found
     }
 
     /// The folder a resolved path is held inside, when there is one to
@@ -1335,14 +1611,6 @@ impl Guarded {
         args: &[&str],
         index: Option<&OsStr>,
     ) -> Result<Command> {
-        let mut command = self.command();
-        command.args(OVERRIDES);
-        if self.stopped_with_caller {
-            // A gc or maintenance git starts on its own after a fetch runs
-            // detached, outside what is stopped with the caller: here it
-            // runs in the call, and is stopped with it.
-            command.args(IN_THE_CALL);
-        }
         // The first word that is neither an option nor the value of a `-c`.
         let named = args
             .iter()
@@ -1351,27 +1619,9 @@ impl Guarded {
         let command_name = named.map(|(_, arg)| arg);
         let submodules = command_name.is_some_and(|name| ENTER_SUBMODULES.contains(name));
         let vetted = self.vet(dir, bare, submodules, index);
-        command.args(self.pins(vetted.as_ref().ok()).iter());
-        if let Some(github) = &self.github {
-            command.args(github.args());
-        }
+        let mut command = self.based(vetted.as_ref().ok());
         match vetted {
-            Ok(pinned) => {
-                // Pinned, so that a pointer changed after the check is not
-                // followed: git takes both folders from here. A repository
-                // that is its own common folder is given none, which git
-                // would read as a linked worktree's.
-                if pinned.common != pinned.git_dir {
-                    command.env("GIT_COMMON_DIR", &pinned.common);
-                }
-                if !bare {
-                    command.arg("-C").arg(dir);
-                }
-                command.arg("--git-dir").arg(&pinned.git_dir);
-                if !bare {
-                    command.arg("--work-tree").arg(dir);
-                }
-            }
+            Ok(pinned) => Self::locate(&mut command, dir, bare, &pinned),
             Err(refused) if self.vetting == Vetting::Enforce => return Err(refused.into()),
             Err(_) => {
                 command.arg(if bare { "--git-dir" } else { "-C" }).arg(dir);
@@ -1389,6 +1639,68 @@ impl Guarded {
             _ => command.args(args),
         };
         Ok(command)
+    }
+}
+
+impl Guarded {
+    /// Git with the settings every call is given, those of the user's own
+    /// config pinned for the repository a call runs in, if it passed.
+    fn based(&self, pinned: Option<&Pinned>) -> Command {
+        let mut command = self.command();
+        command.args(OVERRIDES);
+        if self.stopped_with_caller {
+            // A gc or maintenance git starts on its own after a fetch runs
+            // detached, outside what is stopped with the caller: here it
+            // runs in the call, and is stopped with it.
+            command.args(IN_THE_CALL);
+        }
+        command.args(self.pins(pinned).settings.iter());
+        if let Some(github) = &self.github {
+            command.args(github.args());
+        }
+        command
+    }
+
+    /// Run `command` in the repository at `dir` as it was checked.
+    fn locate(command: &mut Command, dir: &Path, bare: bool, pinned: &Pinned) {
+        // Pinned, so that a pointer changed after the check is not
+        // followed: git takes both folders from here. A repository that is
+        // its own common folder is given none, which git would read as a
+        // linked worktree's.
+        if pinned.common != pinned.git_dir {
+            command.env("GIT_COMMON_DIR", &pinned.common);
+        }
+        if !bare {
+            command.arg("-C").arg(dir);
+        }
+        command.arg("--git-dir").arg(&pinned.git_dir);
+        if !bare {
+            command.arg("--work-tree").arg(dir);
+        }
+    }
+
+    /// Fail unless git takes `url`, from the repository at `dir`, where the
+    /// user's own global config takes it for that repository: a
+    /// `url.*.insteadOf` rewrites an address, and only the user's are
+    /// followed, those an include its state decides brings in left out
+    /// ([`Guarded::pins`]). It is asked as every transfer gives it, as a
+    /// remote named for the call alone ([`Remote::named`]). A push is given
+    /// the address as its push address as well, which `pushInsteadOf` does
+    /// not rewrite.
+    fn leads_to(&self, dir: &Path, bare: bool, pinned: &Pinned, url: &str) -> Result<()> {
+        let named = Remote::At(url.to_string()).named()?;
+        let args = named.args(&["ls-remote", "--get-url", REMOTE]);
+        let mut here = self.based(Some(pinned));
+        Self::locate(&mut here, dir, bare, pinned);
+        here.args(&args);
+        let here = self.collect(&mut here)?;
+        if !(here.ok && here.stdout == self.pins(Some(pinned)).rewrite(url)) {
+            bail!(
+                "{}'s git config changes where its remote is",
+                short_name(dir)
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1428,14 +1740,96 @@ pub enum Remote {
 }
 
 impl Remote {
-    /// What a fetch or a push names as where it goes.
-    pub fn arg(&self) -> &str {
-        match self {
-            Remote::Origin => "origin",
+    /// How a fetch, a push or a listing names where it goes: the settings
+    /// to give git before its command, and the name to give the command.
+    ///
+    /// A kept address is given as the address of a remote named for this
+    /// call alone, with a name no one could guess. Given as it is, git reads
+    /// a remote of the repository's own config named as the address in its
+    /// place, its address and the branches it fetches into alike, and a
+    /// session can add one between any check and git reading the config.
+    pub fn named(&self) -> Result<Named> {
+        let url = match self {
+            Remote::Origin => {
+                return Ok(Named {
+                    settings: Vec::new(),
+                    name: "origin".to_string(),
+                })
+            }
             Remote::At(url) => url,
-        }
+        };
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random)?;
+        let name = format!(
+            "nucleated-{}",
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        Ok(Named {
+            settings: vec!["-c".to_string(), format!("remote.{name}.url={url}")],
+            name,
+        })
     }
 }
+
+/// What the user's global config, and every file it brings in, holds.
+#[derive(Debug, Default)]
+struct UserConfig {
+    /// The files, resolved, whose settings may be pinned: the global
+    /// config, and each file it brings in, at any depth, by `include` or by
+    /// `includeIf "gitdir:…"`, which holds by where the repository is. Not
+    /// one that an `includeIf` of any other kind brings in, even by way of
+    /// others: `onbranch:` and `hasconfig:` hold by the branch a repository
+    /// is on and the remotes its config names, which a session can set.
+    /// Nor, when where one such would lead is not known, any but the global
+    /// config itself.
+    pinned_from: std::collections::BTreeSet<PathBuf>,
+    /// Each address any of them names a proxy for, `http.<address>.proxy`,
+    /// whatever brings the file in.
+    proxied: std::collections::BTreeSet<String>,
+}
+
+/// What one file of the user's config holds.
+#[derive(Debug, Default)]
+struct UserFile {
+    /// Each include's condition, if it has one, and the file it names,
+    /// resolved, if that is there. Nothing for one where it would lead is
+    /// not known.
+    includes: Vec<(Option<String>, Option<PathBuf>)>,
+    /// Each address it names a proxy for.
+    proxied: Vec<String>,
+}
+
+/// Where one call of git goes, as [`Remote::named`] gives it.
+pub struct Named {
+    /// `-c` settings, given before git's command.
+    pub settings: Vec<String>,
+    /// The remote's name, given to the command.
+    pub name: String,
+}
+
+impl Named {
+    /// git's arguments: the settings, then `args`, with `{remote}` in them
+    /// the remote's name.
+    pub fn args<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
+        self.settings
+            .iter()
+            .map(String::as_str)
+            .chain(args.iter().map(|arg| {
+                if *arg == REMOTE {
+                    self.name.as_str()
+                } else {
+                    arg
+                }
+            }))
+            .collect()
+    }
+}
+
+/// Where [`Named::args`] puts the remote's name.
+pub const REMOTE: &str = "{remote}";
 
 impl Guarded {
     /// The nucleus's repos folder, resolved, as its remotes are kept by:
@@ -1450,12 +1844,11 @@ impl Guarded {
         Some(parent.join(repos.file_name()?))
     }
 
-    /// The remote kept for the repository at `dir`. Until the daemon has
-    /// swept its nucleus ([`Git::adopt_remotes`]), one with none yet gets
-    /// the one its config names, if the check takes it and it is the only
-    /// one: a repository made before remotes were kept, or in a nucleus the
-    /// daemon does not run. After that, one with none has none, unless the
-    /// sweep noted it as waiting. A driver's worktrees learn none.
+    /// The remote kept for the repository at `dir`. One with none has none,
+    /// but for `nucleate` in a nucleus the daemon has not swept
+    /// ([`Git::adopt_remotes`]): there, one gets the one its config names, if
+    /// the check takes it and it is the only one, as it would from the sweep.
+    /// A driver's worktrees learn none.
     fn remote_of(&self, dir: &Path, bare: bool) -> Result<Remote> {
         let Some(remotes) = &self.remotes else {
             return Ok(Remote::Origin);
@@ -1467,33 +1860,118 @@ impl Guarded {
             Err(refused) => return Err(refused.into()),
         };
         let may_learn = match self.nucleus() {
-            Some(nucleus) => !remotes.adopted(&nucleus)?,
-            None => false,
+            Some(nucleus) if self.learns => !remotes.adopted(&nucleus)?,
+            _ => false,
         };
         let url = remotes.get_or_learn(&pinned.common, may_learn, || {
-            let mut command = self.command();
-            command
-                .current_dir("/")
-                .args(["config", "--no-includes", "--get-all", "--file"])
-                .arg(pinned.common.join("config"))
-                .arg("remote.origin.url");
-            let out = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
-                .map_err(|failure| anyhow::anyhow!("reading the repo's remote: {failure:?}"))?;
-            let listed = String::from_utf8_lossy(&out.stdout);
-            let urls: Vec<&str> = listed.lines().collect();
-            match urls.as_slice() {
-                [url] if out.ok && remote_address(url) => Ok(url.to_string()),
-                _ => bail!("{} has no remote that can be used", short_name(dir)),
-            }
+            self.configured_remote(&pinned.common)?
+                .with_context(|| format!("{} has no remote that can be used", short_name(dir)))
         })?;
         // Kept before the check refused loopback ssh, say: held to it still.
         // And ssh to a name that is this machine now starts `receive-pack`
         // here, as ssh to its address would.
-        if !remote_address(&url) || ssh_resolves_here(&url) {
+        if !usable_remote(&url) {
             bail!("{} has no remote that can be used", short_name(dir));
         }
+        self.leads_to(dir, bare, &pinned, &url)?;
         Ok(Remote::At(url))
     }
+
+    /// The one remote the config of the repository whose common folder is
+    /// `common` names, if it names one and the check takes it.
+    fn configured_remote(&self, common: &Path) -> Result<Option<String>> {
+        let mut command = self.command();
+        command
+            .current_dir("/")
+            .args(["config", "--no-includes", "--get-all", "--file"])
+            .arg(common.join("config"))
+            .arg("remote.origin.url");
+        let out = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
+            .map_err(|failure| anyhow::anyhow!("reading the repo's remote: {failure:?}"))?;
+        let listed = String::from_utf8_lossy(&out.stdout);
+        let urls: Vec<&str> = listed.lines().collect();
+        Ok(match urls.as_slice() {
+            [url] if out.ok && remote_address(url) => Some(url.to_string()),
+            _ => None,
+        })
+    }
+
+    /// Learn, in the sweep, the remote of the bare repository `bare` from
+    /// its config, if it has none kept and the check takes both. Reporting
+    /// only, a repository refused for its config is learned all the same.
+    /// One whose config cannot be read is looked at again, [`SWEEP_TRIES`]
+    /// times in all: a moment's load is no reason to leave it with no
+    /// remote. Still unread, it is the repository's own doing, unless git
+    /// cannot be run at all, which is an error. So is one the repository
+    /// itself did not cause.
+    fn sweep_one(&self, remotes: &remotes::Remotes, nucleus: &Path, bare: &Path) -> Result<()> {
+        // Only a folder of its own, never a link, in the nucleus.
+        let real = std::fs::symlink_metadata(bare).is_ok_and(|meta| meta.is_dir());
+        let Ok(resolved) = bare.canonicalize() else {
+            return Ok(());
+        };
+        if !real || !resolved.starts_with(nucleus) || resolved == nucleus {
+            return Ok(());
+        }
+        for attempt in 1..=SWEEP_TRIES {
+            match self.sweep_look(bare, &resolved) {
+                Looked::Remote(common, url) => {
+                    return remotes.keep_if_none(&common, &url).map(drop)
+                }
+                Looked::Nothing => return Ok(()),
+                Looked::Unread if attempt < SWEEP_TRIES => std::thread::sleep(SWEEP_PAUSE),
+                Looked::Unread => {}
+            }
+        }
+        if !self.runs() {
+            bail!("git could not be run");
+        }
+        Ok(())
+    }
+
+    /// What the sweep finds in the bare repository `bare`, at `resolved`.
+    fn sweep_look(&self, bare: &Path, resolved: &Path) -> Looked {
+        let common = match self.vet(bare, true, false, None) {
+            Ok(pinned) => pinned.common,
+            Err(refused)
+                if self.vetting == Vetting::Report
+                    && refused.reason == Reason::Config
+                    && !resolved.join("commondir").exists() =>
+            {
+                resolved.to_path_buf()
+            }
+            Err(refused) if refused.reason == Reason::Unreadable => return Looked::Unread,
+            Err(_) => return Looked::Nothing,
+        };
+        match self.configured_remote(&common) {
+            Ok(Some(url)) => Looked::Remote(common, url),
+            Ok(None) => Looked::Nothing,
+            Err(_) => Looked::Unread,
+        }
+    }
+
+    /// Whether git can be run here at all.
+    fn runs(&self) -> bool {
+        let mut command = self.unproxied();
+        command.current_dir("/").arg("--version");
+        crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG).is_ok_and(|out| out.ok)
+    }
+}
+
+/// How many times the sweep looks at a repository whose config it cannot
+/// read, and how long it waits between.
+const SWEEP_TRIES: u32 = 3;
+const SWEEP_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the sweep finds in one repository.
+enum Looked {
+    /// The remote its config names, which the check takes, and its common
+    /// folder.
+    Remote(PathBuf, String),
+    /// None it can keep.
+    Nothing,
+    /// Its config could not be read.
+    Unread,
 }
 
 /// How a caller runs git: as the user would, guarded, as `nucleate` and
@@ -1544,6 +2022,16 @@ fn timed(command: &mut Command, timeout: std::time::Duration) -> Result<Output> 
 }
 
 impl Git {
+    /// Learn no repository's remote from its config outside the daemon's
+    /// sweep ([`Guarded::sweeping_remotes`]): for what a session's agent
+    /// starts, such as the MCP server and the hooks.
+    pub fn learning_no_remotes(self) -> Git {
+        match self {
+            Git::Guarded(guarded) => Git::Guarded(guarded.sweeping_remotes()),
+            other => other,
+        }
+    }
+
     /// True when a refused repository is not run in.
     pub fn enforcing(&self) -> bool {
         matches!(self, Git::Guarded(guarded) if guarded.vetting == Vetting::Enforce)
@@ -1584,8 +2072,22 @@ impl Git {
         }
     }
 
-    /// Keep `url` as the remote of the bare repository `dir`, just made from
-    /// it, in place of any kept for a repository at that path before.
+    /// The address kept for the bare repository `dir`: `Ok(None)` where none
+    /// is, and an error where none is kept at all, as in a container.
+    pub fn kept_remote(&self, dir: &Path) -> Result<Option<String>> {
+        let Git::Guarded(guarded) = self else {
+            bail!("no remotes are kept here");
+        };
+        let Some(remotes) = &guarded.remotes else {
+            bail!("no remotes are kept here");
+        };
+        let pinned = guarded.vet(dir, true, false, None)?;
+        remotes.get(&pinned.common)
+    }
+
+    /// Keep `url` as the remote of the bare repository `dir`, in place of
+    /// any kept for it: for one `nucleate clone` made from `url`, or was
+    /// given `url` for.
     pub fn keep_remote(&self, dir: &Path, url: &str) -> Result<()> {
         let Git::Guarded(guarded) = self else {
             return Ok(());
@@ -1593,12 +2095,15 @@ impl Git {
         let Some(remotes) = &guarded.remotes else {
             return Ok(());
         };
+        if !usable_remote(url) {
+            bail!("cannot clone {url:?}: a repo is cloned from an https:// or ssh address");
+        }
         let pinned = guarded.vet(dir, true, false, None)?;
         remotes.keep(&pinned.common, url)
     }
 
     /// Keep `url` as the remote of the bare repository `dir`, already
-    /// there, if it has none kept: cloned again from `url`. True if it was
+    /// there, if it has none kept: fetched again from `url`. True if it was
     /// kept; false where it had one, which it keeps, or where none is kept
     /// at all.
     pub fn keep_remote_if_none(&self, dir: &Path, url: &str) -> Result<bool> {
@@ -1608,19 +2113,21 @@ impl Git {
         let Some(remotes) = &guarded.remotes else {
             return Ok(false);
         };
-        if !remote_address(url) || ssh_resolves_here(url) {
+        if !usable_remote(url) {
             bail!("cannot clone {url:?}: a repo is cloned from an https:// or ssh address");
         }
         let pinned = guarded.vet(dir, true, false, None)?;
         remotes.keep_if_none(&pinned.common, url)
     }
 
-    /// Learn, once, the remote of each of a nucleus's bare repositories,
-    /// as `list` finds them, from its config, then learn no more there: from then on a
-    /// repository in it has a remote only if `nucleate clone` made it, or if
-    /// it is one of these that could not be learned now, refused by the
-    /// check, say, which learns its own the first time it passes. Nothing
-    /// for a nucleus already swept, or where no remotes are kept.
+    /// Sweep a nucleus once: learn the remote of each of its bare
+    /// repositories, as `list` finds them, that the check takes and that
+    /// has one the check takes in its config, then learn no more there.
+    /// From then on a repository in it has a remote only if `nucleate
+    /// clone` keeps one for it. Nothing for a nucleus already swept, or
+    /// where no remotes are kept. One that cannot be listed, whose
+    /// remotes cannot be written, or where git cannot be run, is not marked
+    /// swept, and is swept again next time.
     pub fn adopt_remotes(&self, list: impl FnOnce() -> Result<Vec<PathBuf>>) -> Result<()> {
         let Git::Guarded(guarded) = self else {
             return Ok(());
@@ -1632,17 +2139,7 @@ impl Git {
             return Ok(());
         }
         for bare in &list()? {
-            if let Ok(Remote::At(_)) = guarded.remote_of(bare, true) {
-                continue;
-            }
-            // Only a folder of its own, never a link, in the nucleus.
-            let real = std::fs::symlink_metadata(bare).is_ok_and(|meta| meta.is_dir());
-            let Ok(resolved) = bare.canonicalize() else {
-                continue;
-            };
-            if real && resolved.starts_with(&nucleus) && resolved != nucleus {
-                remotes.wait(&resolved)?;
-            }
+            guarded.sweep_one(remotes, &nucleus, bare)?;
         }
         remotes.adopt(&nucleus)
     }
@@ -2048,6 +2545,83 @@ mod tests {
     }
 
     #[test]
+    fn the_proxys_password_is_on_no_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("web.git");
+        Git::Plain.init_bare(&repo).unwrap();
+        let secret = "s3cret-proxy-pass";
+        let named = format!("http://user:{secret}@127.0.0.1:9/");
+        let mut guarded = Guarded::new(None, Vetting::Enforce)
+            .quiet()
+            .through_proxy(Some(&named));
+        guarded.global = PathBuf::from("/dev/null");
+        let mut command = guarded
+            .prepare(&repo, true, &["config", "--get", "http.proxy"], None)
+            .unwrap();
+        assert!(!command
+            .get_args()
+            .any(|arg| arg.to_string_lossy().contains(secret)));
+        // Git still goes through it.
+        let out = command.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), named);
+
+        // With none named, one in the user's own config is not used.
+        let global = dir.path().join("gitconfig");
+        std::fs::write(&global, "[http]\n\tproxy = http://127.0.0.1:9/\n").unwrap();
+        let mut guarded = Guarded::new(None, Vetting::Enforce)
+            .quiet()
+            .through_proxy(None);
+        guarded.global = global;
+        let said = Git::Guarded(guarded)
+            .bare(&repo, &["config", "--get", "http.proxy"])
+            .unwrap_or_default();
+        assert_eq!(said, "");
+    }
+
+    #[test]
+    fn a_proxy_the_users_config_names_for_an_address_is_not_used_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("web.git");
+        Git::Plain.init_bare(&repo).unwrap();
+        plain_git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let global = dir.path().join("gitconfig");
+        let included = dir.path().join("included");
+        std::fs::write(
+            &global,
+            format!(
+                "[http \"https://github.com/\"]\n\tproxy = http://127.0.0.1:9/\n\
+                 [includeIf \"onbranch:main\"]\n\tpath = {}\n",
+                included.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &included,
+            "[http \"https://git.example/octo\"]\n\tproxy = http://127.0.0.1:8/\n",
+        )
+        .unwrap();
+        for (named, want) in [
+            (None, ""),
+            (Some("http://127.0.0.1:7/"), "http://127.0.0.1:7/"),
+        ] {
+            let mut guarded = Guarded::new(None, Vetting::Enforce)
+                .quiet()
+                .through_proxy(named);
+            guarded.global = global.clone();
+            let git = Git::Guarded(guarded);
+            for url in [
+                "https://github.com/octo/web.git",
+                "https://git.example/octo/web.git",
+            ] {
+                let said = git
+                    .try_bare(&repo, &["config", "--get-urlmatch", "http.proxy", url])
+                    .unwrap();
+                assert_eq!(said.stdout.trim(), want, "{url} with {named:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_fetch_that_needs_credentials_fails_at_once_without_prompting() {
         let url = asks_for_credentials();
         let dir = tempfile::tempdir().unwrap();
@@ -2099,6 +2673,33 @@ mod tests {
     }
 
     #[test]
+    fn git_lfs_is_allowed_only_as_it_sets_itself_up() {
+        for (key, value) in [
+            ("filter.lfs.clean", "git-lfs clean -- %f"),
+            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("filter.lfs.required", "true"),
+        ] {
+            assert!(allowed(key, Some(value)), "{key} = {value}");
+        }
+        for (key, value) in [
+            (
+                "filter.lfs.clean",
+                Some("git-lfs clean -- %f; touch /tmp/x"),
+            ),
+            ("filter.lfs.smudge", Some("/tmp/git-lfs smudge -- %f")),
+            ("filter.lfs.process", Some("sh")),
+            ("filter.lfs.process", None),
+            ("filter.lfs.required", Some("false")),
+            ("filter.lfs.other", Some("git-lfs filter-process")),
+            ("filter.other.process", Some("git-lfs filter-process")),
+            ("filter.lfs.x.process", Some("git-lfs filter-process")),
+        ] {
+            assert!(!allowed(key, value), "{key} = {value:?}");
+        }
+    }
+
+    #[test]
     fn a_key_that_can_name_a_program_or_another_file_is_refused() {
         for (key, value) in [
             ("core.fsmonitor", Some("/tmp/x")),
@@ -2108,7 +2709,17 @@ mod tests {
             ("core.worktree", Some("/elsewhere")),
             ("core.attributesfile", Some("/tmp/a")),
             ("filter.lfs.clean", Some("/tmp/x")),
+            ("filter.x.smudge", Some("/tmp/x")),
             ("diff.any.textconv", Some("/tmp/x")),
+            ("diff.any.command", Some("/tmp/x")),
+            ("merge.any.driver", Some("/tmp/x")),
+            ("http.proxy", Some("http://elsewhere:3128")),
+            ("http.https://github.com/.extraheader", Some("X: y")),
+            ("http.sslcainfo", Some("/tmp/ca")),
+            (
+                "url.ssh://elsewhere/.pushinsteadof",
+                Some("https://github.com/"),
+            ),
             ("include.path", Some("/tmp/more")),
             ("includeif.gitdir:/.path", Some("/tmp/more")),
             ("remote.origin.uploadpack", Some("/tmp/x")),
@@ -2188,6 +2799,17 @@ mod tests {
             "http://127.0.0.1@example.com/web.git",
             "http://example.com#@127.0.0.1/web.git",
             "http://example.com\\@127.0.0.1/web.git",
+            // A host that ssh, which ends it only at the first `/`, reads
+            // as this machine.
+            "ssh://evil.example#@127.0.0.1/web.git",
+            "ssh://evil.example?@localhost/web.git",
+            "https://evil.example?@github.com/web.git",
+            // A host that git, which decodes `%xx` before it finds the host,
+            // reads as this machine.
+            "ssh://127.0.0.1%2ftmp%2fa@192.0.2.1/web.git",
+            "ssh://localhost%2f@192.0.2.1/web.git",
+            "ssh://%6c%6fcalhost@192.0.2.1/web.git",
+            "https://127.0.0.1%2f@192.0.2.1/web.git",
             "git://example.com/web.git",
             "git+ssh://example.com/web.git",
             "HTTPS://github.com/octo/web.git",
@@ -2337,6 +2959,313 @@ mod tests {
             guarded
         };
         (bare, guarded)
+    }
+
+    /// As [`nucleus`], with its remotes kept in `root`'s `remotes` and
+    /// `kept` kept for the repo, and the user's own config `global`.
+    fn kept_at(root: &Path, url: &str, kept: &str, global: &Path) -> (PathBuf, Git) {
+        let (bare, guarded) = nucleus(root, url);
+        let mut guarded = guarded(Vetting::Enforce);
+        guarded.remotes = Some(super::remotes::Remotes::at(root.join("remotes")));
+        guarded.global = global.to_path_buf();
+        let git = Git::Guarded(guarded);
+        git.keep_remote(&bare, kept).unwrap();
+        (bare, git)
+    }
+
+    #[test]
+    fn a_repo_whose_config_cannot_be_read_for_a_moment_keeps_its_remote_in_the_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let web_url = "https://github.com/octo/web.git";
+        let (web, guarded) = nucleus(&root, web_url);
+        let mut guarded = guarded(Vetting::Enforce).sweeping_remotes();
+        guarded.remotes = Some(super::remotes::Remotes::at(root.join("remotes")));
+        let git = Git::Guarded(guarded);
+        let config = web.join("config");
+        let mode = move |mode: u32| {
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o000);
+        let readable = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            mode(0o644);
+        });
+        git.adopt_remotes(|| Ok(vec![web.clone()])).unwrap();
+        readable.join().unwrap();
+        assert_eq!(
+            git.remote(&web).unwrap(),
+            super::Remote::At(web_url.to_string())
+        );
+    }
+
+    #[test]
+    fn the_daemon_learns_a_remote_only_in_its_one_sweep_of_a_nucleus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let web_url = "https://github.com/octo/web.git";
+        let (web, guarded) = nucleus(&root, web_url);
+        let daemon = || {
+            let mut guarded = guarded(Vetting::Enforce).sweeping_remotes();
+            guarded.remotes = Some(super::remotes::Remotes::at(root.join("remotes")));
+            Git::Guarded(guarded)
+        };
+        let bare = |name: &str, url: &str| {
+            let repo = root.join(".repos").join("_").join(name);
+            plain_git(&root, &["init", "-q", "--bare", repo.to_str().unwrap()]);
+            plain_git(&repo, &["config", "remote.origin.url", url]);
+            repo
+        };
+        // One the check refuses when the sweep looks at it.
+        let api = bare("api.git", "https://github.com/octo/api.git");
+        plain_git(&api, &["config", "pull.rebase", "true"]);
+        let git = daemon();
+        let at = |url: &str| super::Remote::At(url.to_string());
+
+        // Before its sweep, the daemon learns nothing from a repo's config.
+        assert!(git.remote(&web).is_err());
+        git.adopt_remotes(|| Ok(vec![web.clone(), api.clone()]))
+            .unwrap();
+        assert_eq!(git.remote(&web).unwrap(), at(web_url));
+
+        // Put right after the sweep, the one refused then has no remote,
+        // whatever its config says.
+        plain_git(&api, &["config", "--unset", "pull.rebase"]);
+        plain_git(
+            &api,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://elsewhere.example/api.git",
+            ],
+        );
+        let error = format!("{:#}", git.remote(&api).unwrap_err());
+        assert!(error.contains("nucleate clone"), "{error}");
+        // Nor does one made after it.
+        let made = bare("made.git", "https://elsewhere.example/made.git");
+        assert!(git.remote(&made).is_err());
+        // A sweep again changes nothing.
+        git.adopt_remotes(|| Ok(vec![web.clone(), api.clone(), made.clone()]))
+            .unwrap();
+        assert!(git.remote(&api).is_err());
+        assert!(git.remote(&made).is_err());
+
+        // Given its address by nucleate clone, it has that one.
+        git.keep_remote(&api, "https://github.com/octo/api.git")
+            .unwrap();
+        assert_eq!(
+            git.remote(&api).unwrap(),
+            at("https://github.com/octo/api.git")
+        );
+        // And the one learned keeps it, whatever its config says now.
+        plain_git(
+            &web,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://elsewhere.example/web.git",
+            ],
+        );
+        assert_eq!(git.remote(&web).unwrap(), at(web_url));
+    }
+
+    #[test]
+    fn a_fetch_goes_nowhere_but_where_the_kept_address_leads() {
+        use crate::repos::transfer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let served = upstream(&root.join("served"));
+        plain_git(&served, &["commit", "-q", "--allow-empty", "-m", "served"]);
+        plain_git(&served, &["update-server-info"]);
+        let url = serves(&served);
+        let elsewhere = upstream(&root.join("elsewhere"));
+        plain_git(&elsewhere, &["branch", "planted"]);
+        plain_git(&elsewhere, &["update-server-info"]);
+        let elsewhere = serves(&elsewhere);
+        let (bare, git) = kept_at(&root, &url, &url, Path::new("/dev/null"));
+        let main = plain_git(&bare, &["rev-parse", "refs/heads/main"]);
+        // A remote named as the kept address, which git reads in its place
+        // when it is given the address, and which the check takes: one that
+        // leads elsewhere, and one that fetches into the repo's own
+        // branches.
+        plain_git(&bare, &["config", &format!("remote.{url}.url"), &elsewhere]);
+        plain_git(
+            &bare,
+            &[
+                "config",
+                &format!("remote.{url}.fetch"),
+                "+refs/heads/*:refs/heads/*",
+            ],
+        );
+        assert!(git.vet_bare(&bare).is_none());
+        let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
+        assert!(fetched.ok, "{}", fetched.stderr);
+        let has = |name: &str| {
+            std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(&bare)
+                .args(["show-ref", "--verify", "-q", name])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(has("refs/remotes/origin/main"));
+        assert!(!has("refs/remotes/origin/planted"));
+        assert!(!has("refs/heads/planted"));
+        assert_eq!(plain_git(&bare, &["rev-parse", "refs/heads/main"]), main);
+        let one = transfer::fetch_one(&git, &bare, "+refs/heads/*:refs/remotes/origin/*").unwrap();
+        assert!(one.ok, "{}", one.stderr);
+        assert!(!has("refs/remotes/origin/planted"));
+        assert_eq!(plain_git(&bare, &["rev-parse", "refs/heads/main"]), main);
+
+        // The user's own config may send it elsewhere.
+        let other = tempfile::tempdir().unwrap();
+        let root = other.path().canonicalize().unwrap();
+        let url = serves(&upstream(&root.join("served")));
+        let global = root.join("gitconfig");
+        let prefix = url.trim_end_matches("octo/web.git");
+        std::fs::write(
+            &global,
+            format!("[url \"{prefix}\"]\n\tinsteadOf = https://git.example/\n"),
+        )
+        .unwrap();
+        let (bare, git) = kept_at(&root, &url, "https://git.example/octo/web.git", &global);
+        let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
+        assert!(fetched.ok, "{}", fetched.stderr);
+    }
+
+    #[test]
+    fn a_users_rewrite_of_an_address_scoped_to_the_nucleus_is_followed() {
+        use crate::repos::transfer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let url = serves(&upstream(&root.join("served")));
+        let prefix = url.trim_end_matches("octo/web.git");
+        let rewrite = root.join("rewrite");
+        std::fs::write(
+            &rewrite,
+            format!("[url \"{prefix}\"]\n\tinsteadOf = https://git.example/\n"),
+        )
+        .unwrap();
+        let global = root.join("gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[includeIf \"gitdir:{}/.repos/\"]\n\tpath = {}\n",
+                root.display(),
+                rewrite.display()
+            ),
+        )
+        .unwrap();
+        let (bare, git) = kept_at(&root, &url, "https://git.example/octo/web.git", &global);
+        let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
+        assert!(fetched.ok, "{}", fetched.stderr);
+
+        // One a branch brings in is not.
+        std::fs::write(
+            &global,
+            format!(
+                "[includeIf \"onbranch:main\"]\n\tpath = {}\n",
+                rewrite.display()
+            ),
+        )
+        .unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let root = other.path().canonicalize().unwrap();
+        let (bare, git) = kept_at(&root, &url, "https://git.example/octo/web.git", &global);
+        plain_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
+        assert!(!fetched.ok);
+        assert!(
+            fetched.stderr.contains("changes where its remote is"),
+            "{}",
+            fetched.stderr
+        );
+    }
+
+    #[test]
+    fn an_address_is_rewritten_as_git_rewrites_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("gitconfig");
+        std::fs::write(
+            &global,
+            "[url \"https://a.example/\"]\n\tinsteadOf = https://g\n\
+             [url \"https://b.example/\"]\n\tinsteadOf = https://git.ex/\n\
+             [url \"https://a.example/\"]\n\tinsteadOf = https://git.ex/\n\
+             [url \"https://c.example/\"]\n\tinsteadOf = git@git.ex:\n",
+        )
+        .unwrap();
+        let listed = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["config", "--null", "--list", "--file"])
+            .arg(&global)
+            .output()
+            .unwrap();
+        let pins = super::pinned_settings(&String::from_utf8_lossy(&listed.stdout));
+        for url in [
+            "https://git.ex/octo/web.git",
+            "https://gone.example/x.git",
+            "git@git.ex:octo/web.git",
+            "ssh://git.ex/web.git",
+        ] {
+            let said = std::process::Command::new("git")
+                .current_dir("/")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .args(["ls-remote", "--get-url", url])
+                .output()
+                .unwrap();
+            assert_eq!(
+                pins.rewrite(url),
+                String::from_utf8_lossy(&said.stdout).trim(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_push_goes_to_the_kept_address_whatever_rewrites_a_push() {
+        use crate::repos::transfer;
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // Where the kept address leads, and somewhere else.
+        let (target, to_target) = counting_proxy();
+        let (elsewhere, to_elsewhere) = counting_proxy();
+        let kept = "https://git.example/octo/web.git";
+        let global = root.join("gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[url \"{target}/\"]\n\tinsteadOf = https://git.example/\n\
+                 [url \"{elsewhere}/\"]\n\tpushInsteadOf = https://git.example/\n"
+            ),
+        )
+        .unwrap();
+        let (bare, git) = kept_at(&root, kept, kept, &global);
+        let worktree = root.join(".worktrees").join("s1").join("web");
+        plain_git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "work",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let pushed = transfer::push(
+            &git,
+            &worktree,
+            &["-q", "origin", "HEAD:refs/heads/x"],
+            None,
+        )
+        .unwrap();
+        assert!(!pushed.ok);
+        assert_eq!(to_elsewhere.load(SeqCst), 0, "{}", pushed.stderr);
+        assert!(to_target.load(SeqCst) > 0, "{}", pushed.stderr);
     }
 
     #[test]
@@ -2631,10 +3560,63 @@ mod tests {
     }
 
     #[test]
+    fn a_users_setting_for_a_pinned_key_that_a_repos_state_brings_in_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (bare, guarded) = nucleus(&root, "https://elsewhere.example/web.git");
+        plain_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/chosen"]);
+        let marker = root.join("the-users-ssh-ran");
+        let ssh = root.join("users-ssh");
+        std::fs::write(
+            &ssh,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let scoped = root.join("scoped.cfg");
+        std::fs::write(
+            &scoped,
+            format!("[core]\n\tsshCommand = {}\n", ssh.display()),
+        )
+        .unwrap();
+        // Brought in by the branch the repo is on, by a remote its config
+        // names, or by way of another file one of those brings in.
+        let middle = root.join("middle.cfg");
+        std::fs::write(&middle, "[include]\n\tpath = scoped.cfg\n").unwrap();
+        for (condition, file) in [
+            ("onbranch:chosen", "scoped.cfg"),
+            (
+                "hasconfig:remote.*.url:https://elsewhere.example/**",
+                "scoped.cfg",
+            ),
+            ("onbranch:chosen", "middle.cfg"),
+        ] {
+            let global = root.join("global.cfg");
+            std::fs::write(
+                &global,
+                format!("[includeIf \"{condition}\"]\n\tpath = {file}\n"),
+            )
+            .unwrap();
+            let mut enforcing = guarded(Vetting::Enforce);
+            enforcing.global = global;
+            let listed = Git::Guarded(enforcing)
+                .try_bare(&bare, &["ls-remote", "ssh://example.invalid/web.git"])
+                .unwrap();
+            assert!(!listed.ok);
+            assert!(
+                !marker.exists(),
+                "{condition} {file}: the repo chose the ssh"
+            );
+        }
+    }
+
+    #[test]
     fn the_users_own_settings_for_the_pinned_keys_are_kept() {
         let listed = "core.sshcommand\nssh -i key\0gpg.program\n/opt/gpg\0\
                       credential.helper\n\0credential.https://github.com.helper\n!gh\0";
         let settings: Vec<String> = super::pinned_settings(listed)
+            .settings
             .into_iter()
             .map(|setting| setting.to_string_lossy().into_owned())
             .filter(|setting| setting != "-c")
@@ -2708,9 +3690,12 @@ mod tests {
         for here in [
             "192.168.1.20",
             "::ffff:192.168.1.20",
+            "::192.168.1.20",
             "127.0.0.9",
             "::1",
             "0.1.2.3",
+            "169.254.10.1",
+            "fe80::1",
         ] {
             assert!(super::is_here(here.parse().unwrap(), &own), "{here}");
         }
@@ -2718,10 +3703,17 @@ mod tests {
             assert!(!super::is_here(away.parse().unwrap(), &own), "{away}");
         }
         // Looked up, as ssh would look it up.
-        assert!(super::ssh_resolves_here("ssh://agent@localhost/web.git"));
-        assert!(super::ssh_resolves_here("agent@localhost:web.git"));
-        assert!(!super::ssh_resolves_here("ssh://git@[2001:db8::1]/web.git"));
-        assert!(!super::ssh_resolves_here("https://localhost/web.git"));
+        let usable = super::usable_remote;
+        assert!(!usable("ssh://agent@localhost/web.git"));
+        assert!(!usable("agent@localhost:web.git"));
+        assert!(usable("ssh://git@[2001:db8::1]/web.git"));
+        assert!(usable("git@192.0.2.1:web.git"));
+        assert!(usable("http://localhost/web.git"));
+        // A name that cannot be looked up now could be this machine.
+        assert!(!usable("ssh://git@no-such-host.invalid/web.git"));
+        assert!(!usable("git@no-such-host.invalid:web.git"));
+        // And any the check refuses is refused.
+        assert!(!usable("/srv/git/web.git"));
     }
 
     #[test]
