@@ -202,6 +202,7 @@ fn run(cli: Cli) -> Result<u8> {
 }
 
 fn main() -> ExitCode {
+    nucleate::bounded::ask_at_the_terminal();
     match run(Cli::parse()) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {

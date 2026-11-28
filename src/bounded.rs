@@ -12,7 +12,7 @@
 //! Nothing here chooses what is run. A caller runs only the fixed commands
 //! its own design names.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,23 +50,57 @@ pub enum Failure {
     NoAnswer,
 }
 
-/// The children started here that have not been waited for yet, by id. Each
-/// leads a process group of its own. An id leaves this list before its
-/// child is waited for, so an id in it always names this program's child
-/// and never a process that came after it.
-static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+/// The children started here that have not been waited for yet, by id, each
+/// with whether it leads a process group of its own. An id leaves this list
+/// before its child is waited for, so an id in it always names this
+/// program's child and never a process that came after it.
+static LIVE: Mutex<BTreeMap<u32, bool>> = Mutex::new(BTreeMap::new());
 /// Set by [`stop_all`]: from then on nothing more is started.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
-fn live() -> std::sync::MutexGuard<'static, BTreeSet<u32>> {
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<u32, bool>> {
     LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Start a program with nothing on standard input, its output on a pipe, and
-/// a process group of its own, so that stopping it stops what it started too.
-fn spawn(command: &mut Command, stderr: Stdio) -> Result<Child, Failure> {
+/// Set by [`ask_at_the_terminal`].
+static MAY_ASK: AtomicBool = AtomicBool::new(false);
+
+/// Let a program started here ask at the terminal, when this one was
+/// started at one, in its foreground, to be answered there: for a command
+/// someone types, never for the daemon.
+pub fn ask_at_the_terminal() {
+    MAY_ASK.store(true, Ordering::SeqCst);
+}
+
+/// True when a program started here may ask at the terminal: this one
+/// lets it, and reads its input from a terminal in whose foreground it
+/// runs, where someone is to answer.
+fn at_a_terminal() -> bool {
+    if !MAY_ASK.load(Ordering::SeqCst) {
+        return false;
+    }
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(command, 0);
+    // SAFETY: neither call takes a pointer.
+    unsafe {
+        libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp()
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// Start a program with nothing on standard input and its output on a pipe.
+/// It gets a process group of its own, so that stopping it stops what it
+/// started too; but not where it may ask at the terminal
+/// ([`ask_at_the_terminal`]): a group of its own would be in the
+/// background, and anything it started that asked there, as ssh asks about
+/// a host it has not seen or for a key's passphrase, would be stopped,
+/// unanswered.
+fn spawn(command: &mut Command, stderr: Stdio) -> Result<Child, Failure> {
+    let leads = !at_a_terminal();
+    #[cfg(unix)]
+    if leads {
+        std::os::unix::process::CommandExt::process_group(command, 0);
+    }
     let mut started = live();
     // A process whose time is up starts nothing more, even in the moment
     // before it leaves.
@@ -79,25 +113,27 @@ fn spawn(command: &mut Command, stderr: Stdio) -> Result<Child, Failure> {
         .stderr(stderr)
         .spawn()
         .map_err(|_| Failure::Absent)?;
-    started.insert(child.id());
+    started.insert(child.id(), leads);
     Ok(child)
 }
 
-/// Kill a process group, by the id of the child that leads it.
-fn kill_group(id: u32) {
+/// Kill a child, and its process group when it leads one, by its id.
+fn kill_group(id: u32, leads: bool) {
     #[cfg(unix)]
     // SAFETY: `kill` takes no pointers. Only called with the id of a child
-    // that has not been reaped, so it names that child's own process group
-    // and no one else's.
+    // that has not been reaped, so it names that child, or its own process
+    // group, and no one else's.
     unsafe {
-        libc::kill(-(id as libc::pid_t), libc::SIGKILL);
+        let id = id as libc::pid_t;
+        libc::kill(if leads { -id } else { id }, libc::SIGKILL);
     }
 }
 
 /// Stop a child and everything in its process group. Only ever called for a
 /// child that has not been waited for, so the id is still this program's.
 fn stop(child: &mut Child) {
-    kill_group(child.id());
+    let leads = live().get(&child.id()).copied().unwrap_or(false);
+    kill_group(child.id(), leads);
     let _ = child.kill();
 }
 
@@ -115,8 +151,8 @@ fn wait(child: &mut Child) -> std::io::Result<ExitStatus> {
 pub fn stop_all() {
     let started = live();
     STOPPED.store(true, Ordering::SeqCst);
-    for id in started.iter() {
-        kill_group(*id);
+    for (id, leads) in started.iter() {
+        kill_group(*id, *leads);
     }
 }
 
