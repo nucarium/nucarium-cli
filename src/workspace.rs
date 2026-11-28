@@ -879,8 +879,9 @@ impl Workspace {
             bail!("cannot name a repo {name:?} from {url:?}; pass --name");
         }
         // Only from an address the check takes, said here rather than by
-        // refusing the repo once it is made: a folder on this machine is none.
-        if !git::remote_address(url) {
+        // refusing the repo once it is made: a folder on this machine is
+        // none, and nor is ssh to a host that could be this machine.
+        if !git::usable_remote(url) {
             bail!("cannot clone {url:?}: a repo is cloned from an https:// or ssh address");
         }
         let owner = owner.map_or_else(|| layout::owner_of(url), str::to_string);
@@ -2369,6 +2370,24 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>(),
         }
+    }
+
+    #[test]
+    fn a_repo_is_never_cloned_by_ssh_from_a_host_that_could_be_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, _) = nucleus(&root);
+        for url in [
+            "ssh://agent@no-such-host.invalid/web.git",
+            "agent@no-such-host.invalid:web.git",
+        ] {
+            let error = workspace.clone(url, None).err().unwrap();
+            assert!(
+                format!("{error:#}").starts_with("cannot clone"),
+                "{url}: {error:#}"
+            );
+        }
+        assert!(workspace.available().unwrap().is_empty());
     }
 
     #[test]

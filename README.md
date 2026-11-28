@@ -1577,8 +1577,9 @@ there:
   over one environment stop after 10 minutes in all, and a host that runs out
   of time is not tried again in that job, so a remote that never answers
   holds up no other environment for long.
-- An ssh address whose name is this machine when the daemon looks it up is
-  refused when it is fetched or pushed.
+- An ssh address is looked up when it is cloned, fetched or pushed, and
+  refused if it cannot be, or if any address it has is this machine's: a
+  loopback, link-local or unspecified address, or one of its own.
 
 `nucleate` always enforces the check; `vetting` in the daemon's config does
 not change it. A command that would run git in a refused repo fails with

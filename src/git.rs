@@ -496,18 +496,25 @@ fn this_machine(host: &str) -> bool {
     own_names().contains(&host)
 }
 
-/// True for an address that is this machine: a loopback, unspecified or
-/// `0.x.x.x` address, or one of `own`, an IPv4 one written as IPv6 alike.
+/// True for an address that is this machine, or may be: a loopback,
+/// unspecified, link-local or `0.x.x.x` address, or one of `own`, an IPv4
+/// one written as IPv6 alike.
 fn is_here(address: std::net::IpAddr, own: &[std::net::IpAddr]) -> bool {
     use std::net::IpAddr;
-    let address = match address {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+    let as_v4 = |address: IpAddr| match address {
+        IpAddr::V6(v6) => v6.to_ipv4().map_or(address, IpAddr::V4),
         v4 => v4,
+    };
+    let address = as_v4(address);
+    let link_local = match address {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
     };
     address.is_loopback()
         || address.is_unspecified()
+        || link_local
         || matches!(address, IpAddr::V4(v4) if v4.octets()[0] == 0)
-        || own.contains(&address)
+        || own.iter().any(|own| as_v4(*own) == address)
 }
 
 /// The addresses of this machine's own network interfaces.
@@ -559,19 +566,29 @@ pub fn host_of_remote(value: &str) -> Option<String> {
     Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
-/// True when an ssh remote's host is a name that resolves, now, to this
-/// machine. What it resolves to when ssh looks it up again may differ.
-fn ssh_resolves_here(url: &str) -> bool {
+/// True for an address a fetch or a push may go to now: one [`remote_address`]
+/// takes, and, by ssh, one whose host, looked up now, is none of this
+/// machine's addresses. A host that cannot be looked up is refused: what it
+/// is when ssh looks it up is not known. What ssh finds when it looks it up
+/// again may still differ.
+pub fn usable_remote(url: &str) -> bool {
     use std::net::ToSocketAddrs;
+    if !remote_address(url) {
+        return false;
+    }
     let ssh = url.starts_with("ssh://") || !url.contains("://");
     let Some(host) = host_of_remote(url).filter(|_| ssh) else {
-        return false;
+        return true;
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let own = own_addresses();
-    (host, 22)
-        .to_socket_addrs()
-        .is_ok_and(|mut found| found.any(|address| is_here(address.ip(), &own)))
+    match (host, 22).to_socket_addrs() {
+        Ok(found) => {
+            let found: Vec<_> = found.collect();
+            !found.is_empty() && !found.iter().any(|address| is_here(address.ip(), &own))
+        }
+        Err(_) => false,
+    }
 }
 
 /// An IPv4 address as the resolver reads one: one to four parts, each in
@@ -1556,7 +1573,7 @@ impl Guarded {
         // Kept before the check refused loopback ssh, say: held to it still.
         // And ssh to a name that is this machine now starts `receive-pack`
         // here, as ssh to its address would.
-        if !remote_address(&url) || ssh_resolves_here(&url) {
+        if !usable_remote(&url) {
             bail!("{} has no remote that can be used", short_name(dir));
         }
         self.leads_to(dir, bare, &pinned, &url)?;
@@ -1676,7 +1693,7 @@ impl Git {
         let Some(remotes) = &guarded.remotes else {
             return Ok(false);
         };
-        if !remote_address(url) || ssh_resolves_here(url) {
+        if !usable_remote(url) {
             bail!("cannot clone {url:?}: a repo is cloned from an https:// or ssh address");
         }
         let pinned = guarded.vet(dir, true, false, None)?;
@@ -2945,9 +2962,12 @@ mod tests {
         for here in [
             "192.168.1.20",
             "::ffff:192.168.1.20",
+            "::192.168.1.20",
             "127.0.0.9",
             "::1",
             "0.1.2.3",
+            "169.254.10.1",
+            "fe80::1",
         ] {
             assert!(super::is_here(here.parse().unwrap(), &own), "{here}");
         }
@@ -2955,10 +2975,17 @@ mod tests {
             assert!(!super::is_here(away.parse().unwrap(), &own), "{away}");
         }
         // Looked up, as ssh would look it up.
-        assert!(super::ssh_resolves_here("ssh://agent@localhost/web.git"));
-        assert!(super::ssh_resolves_here("agent@localhost:web.git"));
-        assert!(!super::ssh_resolves_here("ssh://git@[2001:db8::1]/web.git"));
-        assert!(!super::ssh_resolves_here("https://localhost/web.git"));
+        let usable = super::usable_remote;
+        assert!(!usable("ssh://agent@localhost/web.git"));
+        assert!(!usable("agent@localhost:web.git"));
+        assert!(usable("ssh://git@[2001:db8::1]/web.git"));
+        assert!(usable("git@192.0.2.1:web.git"));
+        assert!(usable("http://localhost/web.git"));
+        // A name that cannot be looked up now could be this machine.
+        assert!(!usable("ssh://git@no-such-host.invalid/web.git"));
+        assert!(!usable("git@no-such-host.invalid:web.git"));
+        // And any the check refuses is refused.
+        assert!(!usable("/srv/git/web.git"));
     }
 
     #[test]
