@@ -884,6 +884,7 @@ impl Workspace {
         if !git::usable_remote(url) {
             bail!("cannot clone {url:?}: a repo is cloned from an https:// or ssh address");
         }
+        let by_owner = owner.is_some();
         let owner = owner.map_or_else(|| layout::owner_of(url), str::to_string);
         let label = layout::label(&owner, &name);
         if let Some(have) = self
@@ -892,11 +893,20 @@ impl Workspace {
             .find(|a| a.label.eq_ignore_ascii_case(&label))
         {
             // A GitHub repo is the same repo by its owner and name. One with
-            // no owner has only its name, so it must come from the same place.
-            if owner != layout::NO_OWNER || self.remote_url(&have.bare) == url {
-                // One with no address kept, made before addresses were kept,
-                // say, keeps this one from now on.
-                self.git.keep_remote_if_none(&have.bare, url)?;
+            // no owner has only its name, so it must come from the same
+            // place: the address kept for it, or, with none kept, any.
+            let same_place = || match self.git.kept_remote(&have.bare) {
+                Ok(kept) => kept.is_none_or(|kept| kept == url),
+                Err(_) => self.remote_url(&have.bare) == url,
+            };
+            if owner != layout::NO_OWNER || same_place() {
+                // `nucleate clone` keeps the address it is given, in place
+                // of any kept before. One fetched from GitHub for a session
+                // keeps one only where none is kept.
+                match by_owner {
+                    true => self.git.keep_remote_if_none(&have.bare, url).map(drop)?,
+                    false => self.git.keep_remote(&have.bare, url)?,
+                }
                 return Ok(Cloned {
                     repo: have,
                     already_present: true,

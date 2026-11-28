@@ -79,7 +79,9 @@ into remote-tracking refs so that fetching never rewrites a branch a session
 has checked out, and records the remote's default branch. It prints one entry
 in the shape `nucleate available` uses, `{ "repo", "label", "bare" }`, with
 `"already_present"`: cloning a repo that is already there, however its owner
-and name are capitalised, finds it and changes nothing in it.
+and name are capitalised, finds it, keeps `<url>` as its address, and changes
+nothing else. A repo with no GitHub owner is the same repo only when cloned
+from the address kept for it, or when none is kept.
 
 `<url>` is an address git reaches over https or ssh: `https://…`, `ssh://…` or
 `git@host:path`. A folder on this machine, a `file://` address, `git://`,
@@ -88,13 +90,16 @@ and nothing is made: see [Git in session repos](#git-in-session-repos).
 
 The address is kept, apart from the repo, in `~/.config/nucleated/remotes/`.
 Every fetch and push `nucleate` and the daemon make for the repo goes there,
-whatever the repo's config says later. The first housekeeping run over a
-nucleus keeps, for each repo already there, the address its config has then.
-A repo the check refuses then keeps the address its config has the first
-time the check takes it. After that run, a repo `nucleate clone` did not make
-has no address, and is never fetched or pushed; `nucleate clone <url>` of it
-keeps `<url>` as its address. In a nucleus the daemon does not run, each
-repo keeps the address its config has when it is first fetched. A repo moved
+whatever the repo's config says later. The first time the daemon looks at a
+nucleus, it keeps, for each repo already there, the address its config has
+then, if the check takes both (with `vetting = "report"`, a repo the check
+refuses only for a key in its config keeps it too). After that, a repo with no address kept, one
+the check refused then or one made since by anything but `nucleate clone`,
+is never fetched or pushed, and says `no remote is kept for <repo>: clone it
+again with nucleate clone and its address`; `nucleate clone <url>` of it
+keeps `<url>` as its address. In a nucleus the daemon does not run,
+`nucleate` keeps for each repo the address its config has when it is first
+fetched. A repo moved
 to its owner folder keeps its address. In a container, no address is kept:
 fetches and pushes go to the repo's `origin`.
 To move a repo to another address, remove it and clone it again.

@@ -896,6 +896,10 @@ pub struct Guarded {
     /// Nothing for `nucleate`, where git takes the environment's. Boxed,
     /// as most callers have none.
     proxy: Option<Box<Option<String>>>,
+    /// Whether a repository with no remote kept learns the one its config
+    /// names while its nucleus has not been swept: for `nucleate`, run by
+    /// the person. The daemon learns one only in its sweep.
+    learns: bool,
 }
 
 /// The pins read so far, by the git folder they were read for.
@@ -1002,7 +1006,16 @@ impl Guarded {
             pins: Default::default(),
             remotes: kept_remotes(),
             proxy: None,
+            learns: true,
         }
+    }
+
+    /// Learn a repository's remote from its config only in the sweep of its
+    /// nucleus ([`Git::adopt_remotes`]): the daemon's way. Elsewhere, one
+    /// with no remote kept has none.
+    pub fn sweeping_remotes(mut self) -> Guarded {
+        self.learns = false;
+        self
     }
 
     /// Keep the remotes of the repositories in `dir` ([`remotes_dir`]), in
@@ -1534,12 +1547,11 @@ impl Guarded {
         Some(parent.join(repos.file_name()?))
     }
 
-    /// The remote kept for the repository at `dir`. Until the daemon has
-    /// swept its nucleus ([`Git::adopt_remotes`]), one with none yet gets
-    /// the one its config names, if the check takes it and it is the only
-    /// one: a repository made before remotes were kept, or in a nucleus the
-    /// daemon does not run. After that, one with none has none, unless the
-    /// sweep noted it as waiting. A driver's worktrees learn none.
+    /// The remote kept for the repository at `dir`. One with none has none,
+    /// but for `nucleate` in a nucleus the daemon has not swept
+    /// ([`Git::adopt_remotes`]): there, one gets the one its config names, if
+    /// the check takes it and it is the only one, as it would from the sweep.
+    /// A driver's worktrees learn none.
     fn remote_of(&self, dir: &Path, bare: bool) -> Result<Remote> {
         let Some(remotes) = &self.remotes else {
             return Ok(Remote::Origin);
@@ -1551,24 +1563,12 @@ impl Guarded {
             Err(refused) => return Err(refused.into()),
         };
         let may_learn = match self.nucleus() {
-            Some(nucleus) => !remotes.adopted(&nucleus)?,
-            None => false,
+            Some(nucleus) if self.learns => !remotes.adopted(&nucleus)?,
+            _ => false,
         };
         let url = remotes.get_or_learn(&pinned.common, may_learn, || {
-            let mut command = self.command();
-            command
-                .current_dir("/")
-                .args(["config", "--no-includes", "--get-all", "--file"])
-                .arg(pinned.common.join("config"))
-                .arg("remote.origin.url");
-            let out = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
-                .map_err(|failure| anyhow::anyhow!("reading the repo's remote: {failure:?}"))?;
-            let listed = String::from_utf8_lossy(&out.stdout);
-            let urls: Vec<&str> = listed.lines().collect();
-            match urls.as_slice() {
-                [url] if out.ok && remote_address(url) => Ok(url.to_string()),
-                _ => bail!("{} has no remote that can be used", short_name(dir)),
-            }
+            self.configured_remote(&pinned.common)?
+                .with_context(|| format!("{} has no remote that can be used", short_name(dir)))
         })?;
         // Kept before the check refused loopback ssh, say: held to it still.
         // And ssh to a name that is this machine now starts `receive-pack`
@@ -1578,6 +1578,56 @@ impl Guarded {
         }
         self.leads_to(dir, bare, &pinned, &url)?;
         Ok(Remote::At(url))
+    }
+
+    /// The one remote the config of the repository whose common folder is
+    /// `common` names, if it names one and the check takes it.
+    fn configured_remote(&self, common: &Path) -> Result<Option<String>> {
+        let mut command = self.command();
+        command
+            .current_dir("/")
+            .args(["config", "--no-includes", "--get-all", "--file"])
+            .arg(common.join("config"))
+            .arg("remote.origin.url");
+        let out = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
+            .map_err(|failure| anyhow::anyhow!("reading the repo's remote: {failure:?}"))?;
+        let listed = String::from_utf8_lossy(&out.stdout);
+        let urls: Vec<&str> = listed.lines().collect();
+        Ok(match urls.as_slice() {
+            [url] if out.ok && remote_address(url) => Some(url.to_string()),
+            _ => None,
+        })
+    }
+
+    /// Learn, in the sweep, the remote of the bare repository `bare` from
+    /// its config, if it has none kept and the check takes both. Reporting
+    /// only, a repository refused for its config is learned all the same.
+    /// An error is one the repository itself did not cause.
+    fn sweep_one(&self, remotes: &remotes::Remotes, nucleus: &Path, bare: &Path) -> Result<()> {
+        // Only a folder of its own, never a link, in the nucleus.
+        let real = std::fs::symlink_metadata(bare).is_ok_and(|meta| meta.is_dir());
+        let Ok(resolved) = bare.canonicalize() else {
+            return Ok(());
+        };
+        if !real || !resolved.starts_with(nucleus) || resolved == nucleus {
+            return Ok(());
+        }
+        let common = match self.vet(bare, true, false, None) {
+            Ok(pinned) => pinned.common,
+            Err(refused)
+                if self.vetting == Vetting::Report
+                    && refused.reason == Reason::Config
+                    && !resolved.join("commondir").exists() =>
+            {
+                resolved
+            }
+            Err(_) => return Ok(()),
+        };
+        // A config that cannot be read now is one the repository made so.
+        if let Ok(Some(url)) = self.configured_remote(&common) {
+            remotes.keep_if_none(&common, &url)?;
+        }
+        Ok(())
     }
 }
 
@@ -1669,8 +1719,22 @@ impl Git {
         }
     }
 
-    /// Keep `url` as the remote of the bare repository `dir`, just made from
-    /// it, in place of any kept for a repository at that path before.
+    /// The address kept for the bare repository `dir`: `Ok(None)` where none
+    /// is, and an error where none is kept at all, as in a container.
+    pub fn kept_remote(&self, dir: &Path) -> Result<Option<String>> {
+        let Git::Guarded(guarded) = self else {
+            bail!("no remotes are kept here");
+        };
+        let Some(remotes) = &guarded.remotes else {
+            bail!("no remotes are kept here");
+        };
+        let pinned = guarded.vet(dir, true, false, None)?;
+        remotes.get(&pinned.common)
+    }
+
+    /// Keep `url` as the remote of the bare repository `dir`, in place of
+    /// any kept for it: for one `nucleate clone` made from `url`, or was
+    /// given `url` for.
     pub fn keep_remote(&self, dir: &Path, url: &str) -> Result<()> {
         let Git::Guarded(guarded) = self else {
             return Ok(());
@@ -1678,12 +1742,15 @@ impl Git {
         let Some(remotes) = &guarded.remotes else {
             return Ok(());
         };
+        if !usable_remote(url) {
+            bail!("cannot clone {url:?}: a repo is cloned from an https:// or ssh address");
+        }
         let pinned = guarded.vet(dir, true, false, None)?;
         remotes.keep(&pinned.common, url)
     }
 
     /// Keep `url` as the remote of the bare repository `dir`, already
-    /// there, if it has none kept: cloned again from `url`. True if it was
+    /// there, if it has none kept: fetched again from `url`. True if it was
     /// kept; false where it had one, which it keeps, or where none is kept
     /// at all.
     pub fn keep_remote_if_none(&self, dir: &Path, url: &str) -> Result<bool> {
@@ -1700,12 +1767,14 @@ impl Git {
         remotes.keep_if_none(&pinned.common, url)
     }
 
-    /// Learn, once, the remote of each of a nucleus's bare repositories,
-    /// as `list` finds them, from its config, then learn no more there: from then on a
-    /// repository in it has a remote only if `nucleate clone` made it, or if
-    /// it is one of these that could not be learned now, refused by the
-    /// check, say, which learns its own the first time it passes. Nothing
-    /// for a nucleus already swept, or where no remotes are kept.
+    /// Sweep a nucleus once: learn the remote of each of its bare
+    /// repositories, as `list` finds them, that the check takes and that
+    /// has one the check takes in its config, then learn no more there.
+    /// From then on a repository in it has a remote only if `nucleate
+    /// clone` keeps one for it. Nothing for a nucleus already swept, or
+    /// where no remotes are kept. One that cannot be listed, or whose
+    /// remotes cannot be written, is not marked swept, and is swept again
+    /// next time.
     pub fn adopt_remotes(&self, list: impl FnOnce() -> Result<Vec<PathBuf>>) -> Result<()> {
         let Git::Guarded(guarded) = self else {
             return Ok(());
@@ -1717,17 +1786,7 @@ impl Git {
             return Ok(());
         }
         for bare in &list()? {
-            if let Ok(Remote::At(_)) = guarded.remote_of(bare, true) {
-                continue;
-            }
-            // Only a folder of its own, never a link, in the nucleus.
-            let real = std::fs::symlink_metadata(bare).is_ok_and(|meta| meta.is_dir());
-            let Ok(resolved) = bare.canonicalize() else {
-                continue;
-            };
-            if real && resolved.starts_with(&nucleus) && resolved != nucleus {
-                remotes.wait(&resolved)?;
-            }
+            guarded.sweep_one(remotes, &nucleus, bare)?;
         }
         remotes.adopt(&nucleus)
     }
@@ -2510,6 +2569,76 @@ mod tests {
         let git = Git::Guarded(guarded);
         git.keep_remote(&bare, kept).unwrap();
         (bare, git)
+    }
+
+    #[test]
+    fn the_daemon_learns_a_remote_only_in_its_one_sweep_of_a_nucleus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let web_url = "https://github.com/octo/web.git";
+        let (web, guarded) = nucleus(&root, web_url);
+        let daemon = || {
+            let mut guarded = guarded(Vetting::Enforce).sweeping_remotes();
+            guarded.remotes = Some(super::remotes::Remotes::at(root.join("remotes")));
+            Git::Guarded(guarded)
+        };
+        let bare = |name: &str, url: &str| {
+            let repo = root.join(".repos").join("_").join(name);
+            plain_git(&root, &["init", "-q", "--bare", repo.to_str().unwrap()]);
+            plain_git(&repo, &["config", "remote.origin.url", url]);
+            repo
+        };
+        // One the check refuses when the sweep looks at it.
+        let api = bare("api.git", "https://github.com/octo/api.git");
+        plain_git(&api, &["config", "pull.rebase", "true"]);
+        let git = daemon();
+        let at = |url: &str| super::Remote::At(url.to_string());
+
+        // Before its sweep, the daemon learns nothing from a repo's config.
+        assert!(git.remote(&web).is_err());
+        git.adopt_remotes(|| Ok(vec![web.clone(), api.clone()]))
+            .unwrap();
+        assert_eq!(git.remote(&web).unwrap(), at(web_url));
+
+        // Put right after the sweep, the one refused then has no remote,
+        // whatever its config says.
+        plain_git(&api, &["config", "--unset", "pull.rebase"]);
+        plain_git(
+            &api,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://elsewhere.example/api.git",
+            ],
+        );
+        let error = format!("{:#}", git.remote(&api).unwrap_err());
+        assert!(error.contains("nucleate clone"), "{error}");
+        // Nor does one made after it.
+        let made = bare("made.git", "https://elsewhere.example/made.git");
+        assert!(git.remote(&made).is_err());
+        // A sweep again changes nothing.
+        git.adopt_remotes(|| Ok(vec![web.clone(), api.clone(), made.clone()]))
+            .unwrap();
+        assert!(git.remote(&api).is_err());
+        assert!(git.remote(&made).is_err());
+
+        // Given its address by nucleate clone, it has that one.
+        git.keep_remote(&api, "https://github.com/octo/api.git")
+            .unwrap();
+        assert_eq!(
+            git.remote(&api).unwrap(),
+            at("https://github.com/octo/api.git")
+        );
+        // And the one learned keeps it, whatever its config says now.
+        plain_git(
+            &web,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://elsewhere.example/web.git",
+            ],
+        );
+        assert_eq!(git.remote(&web).unwrap(), at(web_url));
     }
 
     #[test]
