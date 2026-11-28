@@ -628,10 +628,9 @@ impl Workspace {
     /// Remove what checkouts stopped before their worktree moved into a
     /// session left in `.seeds/.checkouts`: a folder there that no running
     /// checkout holds locked. Git's records of worktrees in it are unlocked,
-    /// the folder goes, all of it, never through a link, and each repo with
-    /// such a record is pruned and the branch git made for it deleted. No
-    /// lock is waited for: a folder someone else holds is left for a later
-    /// sweep.
+    /// the folder goes, all of it, never through a link, each repo with such
+    /// a record is pruned, and the branch git made is deleted. No lock is
+    /// waited for: a folder someone else holds is left for a later sweep.
     fn sweep_checkouts(&self) {
         let Ok(above) =
             paths::Dir::open(&self.seeds_dir, false).and_then(|seeds| seeds.at(CHECKOUTS))
@@ -667,15 +666,17 @@ impl Workspace {
             if above.remove_all(&name).is_err() {
                 continue;
             }
-            for item in held {
+            for item in &held {
                 if self.holds_only_its_own(&item.bare) {
                     let _ = self.git.try_bare(&item.bare, &["worktree", "prune"]);
                 }
-                if let Some(branch) = &branch {
-                    let _ = self
-                        .git
-                        .try_bare(&item.bare, &["branch", "-D", "--", branch]);
-                }
+            }
+            // A checkout is of one repo. Records that say otherwise were
+            // written by something else, and no branch is deleted for them.
+            if let (Some(branch), [item]) = (&branch, held.as_slice()) {
+                let _ = self
+                    .git
+                    .try_bare(&item.bare, &["branch", "-D", "--", branch]);
             }
         }
     }
@@ -2511,6 +2512,80 @@ mod tests {
         fs::create_dir_all(&flat).unwrap();
         fs::write(flat.join(".env"), "OCTO=1\n").unwrap();
         assert_eq!(workspace.seed_root(&item).unwrap(), None);
+    }
+
+    #[test]
+    fn a_record_planted_in_another_repo_deletes_no_branch_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, _) = nucleus(&root);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let upstream = root.join("upstream");
+        git(&["init", "-q", "-b", "main", upstream.to_str().unwrap()]);
+        fs::write(upstream.join("README.md"), "demo\n").unwrap();
+        let tree = format!("--git-dir={}", upstream.join(".git").display());
+        let work = format!("--work-tree={}", upstream.display());
+        git(&[&tree, &work, "add", "README.md"]);
+        git(&[&tree, &work, "commit", "-q", "-m", "first"]);
+        let clone = |name: &str| {
+            let bare = root.join(".repos").join(name);
+            git(&[
+                "clone",
+                "-q",
+                "--bare",
+                upstream.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ]);
+            let in_bare = format!("--git-dir={}", bare.display());
+            git(&[&in_bare, "remote", "remove", "origin"]);
+            (bare, in_bare)
+        };
+        let (_, in_demo) = clone("demo.git");
+        let (other, in_other) = clone("other.git");
+        // A checkout of demo stopped before the move.
+        let dead = root.join(".seeds").join(CHECKOUTS).join(".checkout.dead");
+        fs::create_dir_all(&dead).unwrap();
+        let left = dead.join("helper-demo");
+        git(&[
+            &in_demo,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "workspace/helper",
+            left.to_str().unwrap(),
+            "main",
+        ]);
+        fs::write(dead.join(MADE_BRANCH), "workspace/helper\n").unwrap();
+        // A session's work in other, on a branch of the same name, and a
+        // record a session put in other naming the stopped checkout.
+        git(&[&in_other, "branch", "workspace/helper", "main"]);
+        let planted = other.join("worktrees").join("planted");
+        fs::create_dir_all(&planted).unwrap();
+        fs::write(
+            planted.join("gitdir"),
+            format!("{}\n", left.join(".git").display()),
+        )
+        .unwrap();
+
+        workspace.prune_worktrees().unwrap();
+
+        assert!(!dead.exists());
+        assert!(git(&[&in_other, "branch", "--list"]).contains("workspace/helper"));
     }
 
     #[test]
