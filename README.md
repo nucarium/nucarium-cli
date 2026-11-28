@@ -1556,8 +1556,9 @@ there:
 - It also gives, on the command line, `core.sshCommand`, `core.askPass`,
   `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`,
   `push.recurseSubmodules` and `submodule.recurse` the values your global
-  config gives them (or git's defaults), and empties git's list of credential
-  helpers before putting back the ones your global config names. A repo's
+  config gives them for that repo, `includeIf` sections included (or git's
+  defaults), and empties git's list of credential helpers before putting back
+  the ones your global config names for it. A repo's
   own settings for these never count, even if git reads them.
 - It starts git with none of its caller's environment but `PATH`, `HOME`,
   `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`,

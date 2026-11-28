@@ -815,14 +815,21 @@ pub struct Guarded {
     /// given only the variables of it [`KEPT`] names.
     environment: Vec<(OsString, OsString)>,
     /// What the user's global config gives the [`PINNED`] keys and the
-    /// credential helpers, read the first time a call needs it.
-    pins: std::sync::Arc<std::sync::OnceLock<Vec<OsString>>>,
+    /// credential helpers, for each repository's git folder, read the first
+    /// time a call there needs it.
+    pins: std::sync::Arc<std::sync::Mutex<PinsKnown>>,
     /// Where each repository's remote is kept, out of the reach of the
     /// sessions that write the repository: fetches and pushes go there,
     /// whatever its config says. Nothing inside a container, whose
     /// repositories git runs in there.
     remotes: Option<remotes::Remotes>,
 }
+
+/// The pins read so far, by the git folder they were read for.
+type PinsKnown = std::collections::BTreeMap<Option<PathBuf>, std::sync::Arc<Vec<OsString>>>;
+
+/// The most git folders whose pins are remembered at once.
+const MAX_PINS_KNOWN: usize = 1024;
 
 /// Settings given to a call stopped with its caller: nothing it starts by
 /// itself goes on after it.
@@ -1018,21 +1025,41 @@ impl Guarded {
     /// The settings that give the [`PINNED`] keys their values from the
     /// user's own global config, and put its credential helpers back after
     /// [`OVERRIDES`] empties git's list of them, which a repository's would
-    /// otherwise have joined. Read once, from `/`, includes and all.
-    fn pins(&self) -> &[OsString] {
-        self.pins.get_or_init(|| {
-            let mut command = self.command();
-            command
-                .current_dir("/")
-                .args(["config", "--includes", "--null", "--list", "--file"])
-                .arg(&self.global);
-            let listed = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
-                .ok()
-                .filter(|out| out.ok)
-                .map(|out| out.stdout)
-                .unwrap_or_default();
-            pinned_settings(&String::from_utf8_lossy(&listed))
-        })
+    /// otherwise have joined. Read from `/`, includes and all, once for each
+    /// repository: an `includeIf "gitdir:…"` in the global config holds for
+    /// the one the call runs in. Only the global config is read; the
+    /// repository's own is not.
+    fn pins(&self, pinned: Option<&Pinned>) -> std::sync::Arc<Vec<OsString>> {
+        let key = pinned.map(|pinned| pinned.git_dir.clone());
+        let mut known = self
+            .pins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pins) = known.get(&key) {
+            return pins.clone();
+        }
+        let mut command = self.command();
+        command.current_dir("/");
+        if let Some(pinned) = pinned {
+            if pinned.common != pinned.git_dir {
+                command.env("GIT_COMMON_DIR", &pinned.common);
+            }
+            command.arg("--git-dir").arg(&pinned.git_dir);
+        }
+        command
+            .args(["config", "--includes", "--null", "--list", "--file"])
+            .arg(&self.global);
+        let listed = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
+            .ok()
+            .filter(|out| out.ok)
+            .map(|out| out.stdout)
+            .unwrap_or_default();
+        let pins = std::sync::Arc::new(pinned_settings(&String::from_utf8_lossy(&listed)));
+        if known.len() >= MAX_PINS_KNOWN {
+            known.clear();
+        }
+        known.insert(key, pins.clone());
+        pins
     }
 
     /// The folder a resolved path is held inside, when there is one to
@@ -1260,10 +1287,6 @@ impl Guarded {
             // runs in the call, and is stopped with it.
             command.args(IN_THE_CALL);
         }
-        command.args(self.pins());
-        if let Some(github) = &self.github {
-            command.args(github.args());
-        }
         // The first word that is neither an option nor the value of a `-c`.
         let named = args
             .iter()
@@ -1271,7 +1294,12 @@ impl Guarded {
             .find(|(at, arg)| !arg.starts_with('-') && (*at == 0 || args[at - 1] != "-c"));
         let command_name = named.map(|(_, arg)| arg);
         let submodules = command_name.is_some_and(|name| ENTER_SUBMODULES.contains(name));
-        match self.vet(dir, bare, submodules, index) {
+        let vetted = self.vet(dir, bare, submodules, index);
+        command.args(self.pins(vetted.as_ref().ok()).iter());
+        if let Some(github) = &self.github {
+            command.args(github.args());
+        }
+        match vetted {
             Ok(pinned) => {
                 // Pinned, so that a pointer changed after the check is not
                 // followed: git takes both folders from here. A repository
@@ -2419,6 +2447,46 @@ mod tests {
             .unwrap();
         assert!(!listed.ok);
         assert!(!marker.exists(), "a program the repo's config names ran");
+    }
+
+    #[test]
+    fn a_users_setting_for_a_pinned_key_scoped_to_the_nucleus_holds_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let marker = root.join("the-users-ssh-ran");
+        let (bare, guarded) = nucleus(&root, &asks_for_credentials());
+        // The user's own ssh, set only for the repos under this nucleus.
+        let ssh = root.join("users-ssh");
+        std::fs::write(
+            &ssh,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let scoped = root.join("work.cfg");
+        std::fs::write(
+            &scoped,
+            format!("[core]\n\tsshCommand = {}\n", ssh.display()),
+        )
+        .unwrap();
+        let global = root.join("global.cfg");
+        std::fs::write(
+            &global,
+            format!(
+                "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+                root.join(".repos").display(),
+                scoped.display()
+            ),
+        )
+        .unwrap();
+        let mut enforcing = guarded(Vetting::Enforce);
+        enforcing.global = global;
+        let listed = Git::Guarded(enforcing)
+            .try_bare(&bare, &["ls-remote", "ssh://example.invalid/web.git"])
+            .unwrap();
+        assert!(!listed.ok);
+        assert!(marker.exists(), "the user's own ssh was not used");
     }
 
     #[test]
