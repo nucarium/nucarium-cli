@@ -1506,8 +1506,10 @@ there:
   `core.logallrefupdates`, `core.ignorecase`, `core.precomposeunicode`,
   `core.hooksPath`, `remote.<name>.url`, `remote.<name>.fetch`,
   `branch.<name>.remote`, `branch.<name>.merge`,
-  `branch.<name>.vscode-merge-base`, `extensions.worktreeConfig`, and any
-  `gc.<key>` set to a number. These are what `git clone`, `git worktree add`
+  `branch.<name>.vscode-merge-base`, `extensions.worktreeConfig`, any
+  `gc.<key>` set to a number, and `filter.lfs.clean`, `filter.lfs.smudge`,
+  `filter.lfs.process` and `filter.lfs.required` set to what `git lfs
+  install` writes. These are what `git clone`, `git worktree add`, `git lfs`
   and `nucleate` write, and the branch keys `nucleate hook-create` adds for
   each session. A `remote.<name>.url` must be an address git reaches over
   https or ssh (`https://…`, `ssh://…`, `git@host:path`; `http://` only to
@@ -1515,9 +1517,14 @@ there:
   folder's hooks and lets a fetch read any repo on the box, ssh to this
   machine does the same, and `ext::` and the like name a program outright.
   Fetches and pushes go to the address kept for the repo when it was cloned
-  (see [Layout](#layout)), not to the one in its config. A repo's `credential.*` and `url.*.insteadOf` are not on the
-  list: a fetch uses the agent user's own credential helper and rewrites, from
-  the global config below, and never a repo's. Where a `github_token_file` is
+  (see [Layout](#layout)), not to the one in its config. A repo's `credential.*`, `url.*`
+  and `http.*` are not on the list: a fetch uses the agent user's own
+  credential helper and `url.*.insteadOf` rewrites, from the global config
+  below, and never a repo's. Just before each fetch or push, git is asked
+  where the kept address leads from the repo; if that is not where it leads
+  with the global config alone, nothing is fetched or pushed. A push is given
+  the kept address as its push address too, so `pushInsteadOf` does not
+  change where it goes. Where a `github_token_file` is
   set, the helper for `https://github.com` is replaced on the command line by
   one that reads that file; only the file's path is on the command line.
 - It refuses a repo whose git folder holds a link anywhere in it but among
@@ -1603,12 +1610,13 @@ held up by it.
 The check runs just before each call, so a session that rewrites a repo's
 config, or adds a `commondir` or a link to a bare repo, between the check and
 git's own read of it could still slip past it. The settings on the command
-line, and the address kept for the repo, hold either way; a filter, diff or
-merge driver, a `url.*.insteadOf` or an `http.*` setting such a config names
-does not.
+line, and the address kept for the repo, hold either way, and where the
+address leads is asked again just before a fetch or push; a filter, diff or
+merge driver or an `http.*` setting such a config names does not hold.
 
 **Checking a box before enforcing.** A repo set up by hand or by another tool
 may hold a key that is not on the list (`submodule.*`, `pull.rebase`, `lfs.*`,
+a filter other than git-lfs's,
 a `core.hooksPath` set by husky alongside something else). To find out without
 the daemon refusing anything (`nucleate` refuses such a repo either way):
 
