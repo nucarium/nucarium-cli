@@ -8,7 +8,8 @@
 //! .worktrees/<session>/      one folder per session
 //!     .workspace.json        the session's manifest
 //!     <repo>/                a linked git worktree of one bare clone
-//! .seeds/<repo>/             untracked files copied into new worktrees
+//! .seeds/<owner>/<repo>/     untracked files copied into new worktrees
+//! .seeds/_/<repo>/           the same, for a repo with no owner
 //! ```
 //!
 //! A repo is available when its clone exists. A nucleus made before owner
@@ -39,6 +40,12 @@ const AGENTS: &str = "AGENTS.md";
 const MAX_MANIFEST: u64 = 1024 * 1024;
 /// Where the worktrees a session's subagents make go, inside the session.
 pub(crate) const SUBWORKTREES: &str = ".subworktrees";
+/// A repository's list of the seed files it wants, which it commits.
+const WORKTREE_INCLUDE: &str = ".worktreeinclude";
+/// The most of a `.worktreeinclude` that is read: a list of patterns.
+const MAX_INCLUDE: u64 = 64 * 1024;
+/// The most one seed file may hold: an `.env`, a local config.
+const MAX_SEED: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoInfo {
@@ -280,26 +287,46 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+/// Copy the seed at `src`, one of the owner's, to the entry `name` of the
+/// worktree folder `into`, held open. The worktree is the repository's, and
+/// what it commits may be a link: a folder on the way is never reached
+/// through one, and a file or a link that is there is replaced as an entry,
+/// never written through. A link among the seeds is copied as a link.
+fn copy_seed(src: &Path, into: &paths::Dir, name: &str) -> Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(src)?;
-        let _ = fs::remove_file(dst);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, dst)?;
-        #[cfg(not(unix))]
-        let _ = target;
+        match into.look(name) {
+            Ok(entry) if entry.dir => bail!("a folder is where {name} goes"),
+            Ok(_) => into.unlink(name)?,
+            Err(_) => {}
+        }
+        into.symlink(&target, name)?;
     } else if meta.is_dir() {
-        fs::create_dir_all(dst)?;
+        let below = into.at_or_make(name, 0o777)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+            let Some(inner) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            copy_seed(&entry.path(), &below, &inner)?;
         }
     } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        // Never a pipe or a device, and never through a link swapped in.
+        let looked = paths::look_regular(src)?;
+        if looked.len > MAX_SEED {
+            bail!("{} is too large to seed", src.display());
         }
-        fs::copy(src, dst)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(paths::open_looked(src, &looked)?, MAX_SEED + 1),
+            &mut bytes,
+        )?;
+        if bytes.len() as u64 > MAX_SEED {
+            bail!("{} is too large to seed", src.display());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        into.replace_with_mode(name, &bytes, meta.permissions().mode() & 0o777)?;
     }
     Ok(())
 }
@@ -1031,13 +1058,54 @@ impl Workspace {
         Ok(resolved)
     }
 
-    fn copy_includes(&self, repo: &str, child: &Path) -> Result<()> {
-        let include = child.join(".worktreeinclude");
-        let seed_root = self.seeds_dir.join(repo);
-        if !include.is_file() || !seed_root.is_dir() {
-            return Ok(());
+    /// Where the seeds for a repo are: `.seeds/<owner>/<name>/`, by its
+    /// owner as its label has it (`_` for a repo with none), so a repo of
+    /// the same name from another owner never gets them. A nucleus seeded
+    /// before that has `.seeds/<name>/`, which is still used, but only
+    /// while this nucleus has no other repo of that name and no owner
+    /// folder of that name, so that it can be meant for no other.
+    fn seed_root(&self, item: &Available) -> Result<Option<PathBuf>> {
+        let (owner, name) = item
+            .label
+            .split_once('/')
+            .unwrap_or((layout::NO_OWNER, item.repo.as_str()));
+        let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+        let keyed = self.seeds_dir.join(owner).join(name);
+        if real_dir(&keyed) {
+            return Ok(Some(keyed));
         }
-        for raw in fs::read_to_string(&include)?.lines() {
+        let flat = self.seeds_dir.join(&item.repo);
+        if !real_dir(&flat) {
+            return Ok(None);
+        }
+        let available = self.available()?;
+        let same_name = available
+            .iter()
+            .filter(|other| other.repo.eq_ignore_ascii_case(&item.repo))
+            .count();
+        let an_owner = available.iter().any(|other| {
+            other
+                .label
+                .split_once('/')
+                .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&item.repo))
+        });
+        Ok((same_name == 1 && !an_owner).then_some(flat))
+    }
+
+    /// Copy into a new worktree the seed files its repository's committed
+    /// `.worktreeinclude` lists. A seed that would land through a link the
+    /// repository commits is not copied, and is said so.
+    fn copy_includes(&self, item: &Available, child: &Path) -> Result<()> {
+        let Some(seed_root) = self.seed_root(item)? else {
+            return Ok(());
+        };
+        // The repository's own file: not through a link, and not without end.
+        let Ok(include) = paths::read_plain(&child.join(WORKTREE_INCLUDE), MAX_INCLUDE) else {
+            return Ok(());
+        };
+        let worktree = paths::Dir::open(child, false)
+            .with_context(|| format!("opening {}", child.display()))?;
+        for raw in include.lines() {
             let pattern = raw.trim();
             let escapes = Path::new(pattern)
                 .components()
@@ -1053,7 +1121,29 @@ impl Workspace {
             );
             for source in glob::glob(&full)?.flatten() {
                 let relative = source.strip_prefix(&seed_root)?;
-                copy_tree(&source, &child.join(relative))?;
+                let parts: Vec<&str> = relative
+                    .components()
+                    .filter_map(|part| match part {
+                        Component::Normal(part) => part.to_str(),
+                        _ => None,
+                    })
+                    .collect();
+                let Some((name, above)) = parts.split_last() else {
+                    continue;
+                };
+                let copied = above
+                    .iter()
+                    .try_fold(None::<paths::Dir>, |at, part| {
+                        at.as_ref().unwrap_or(&worktree).at_or_make(part, 0o777).map(Some)
+                    })
+                    .map_err(anyhow::Error::from)
+                    .and_then(|at| copy_seed(&source, at.as_ref().unwrap_or(&worktree), name));
+                if let Err(error) = copied {
+                    eprintln!(
+                        "nucleate: {} not seeded: {error:#}",
+                        relative.display()
+                    );
+                }
             }
         }
         Ok(())
@@ -1124,7 +1214,7 @@ impl Workspace {
                 &["worktree", "add", "-b", &branch, &child_arg, &start],
             )?;
         }
-        self.copy_includes(&item.repo, &child)?;
+        self.copy_includes(&item, &child)?;
 
         let info = RepoInfo {
             label: item.label.clone(),

@@ -515,6 +515,71 @@ fn seed_files_named_by_the_repo_are_copied_in() {
 }
 
 #[test]
+fn a_seed_is_never_written_through_a_link_the_repo_commits() {
+    let f = Fixture::new();
+    let outside = f.home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let victim = f.home.join(".bashrc");
+    fs::write(&victim, "export PATH\n").unwrap();
+    // The repo commits `.env` as a link to a file of the user's, and
+    // `config` as a link to a folder outside, and lists both as seeds.
+    std::os::unix::fs::symlink(&victim, f.upstream.join(".env")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.upstream.join("config")).unwrap();
+    fs::write(f.upstream.join(".gitignore"), "").unwrap();
+    fs::write(f.upstream.join(".worktreeinclude"), ".env\nconfig/local.yml\n").unwrap();
+    f.git(&f.upstream, &["add", "-A"]);
+    f.git(&f.upstream, &["commit", "-q", "-m", "links"]);
+    f.git(&f.bare(), &["fetch", "-q", "origin"]);
+    // Kept by the repo's name alone, as before owner folders.
+    let seeds = f.root.join(".seeds").join("demo");
+    fs::create_dir_all(seeds.join("config")).unwrap();
+    fs::write(seeds.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(seeds.join("config/local.yml"), "local: true\n").unwrap();
+
+    let session = f.session_with_demo("s1");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "export PATH\n");
+    assert!(!outside.join("local.yml").exists());
+    // The link where the seed goes is replaced by the seed.
+    let env = session.join("demo").join(".env");
+    assert!(fs::symlink_metadata(&env).unwrap().is_file());
+    assert_eq!(fs::read_to_string(&env).unwrap(), "SECRET=1\n");
+}
+
+#[test]
+fn seeds_go_only_to_the_repo_of_the_owner_they_are_kept_under() {
+    let f = Fixture::new();
+    f.github_on_disk();
+    // other/demo lists `.env` as a seed too.
+    f.on_github_as("other", "demo");
+    let theirs = f.github_owner("other").join("demo.git");
+    fs::write(theirs.join(".worktreeinclude"), ".env\n").unwrap();
+    f.git(&theirs, &["add", "-A"]);
+    f.git(&theirs, &["commit", "-q", "-m", "seeds"]);
+    let seeds = f.root.join(".seeds").join("octo").join("demo");
+    fs::create_dir_all(&seeds).unwrap();
+    fs::write(seeds.join(".env"), "OCTO=1\n").unwrap();
+
+    f.ok(&f.root, &["create-session", "s1", "other/demo"]);
+    assert!(!f.session("s1").join("demo").join(".env").exists());
+    f.ok(&f.root, &["create-session", "s2", "octo/demo"]);
+    assert_eq!(
+        fs::read_to_string(f.session("s2").join("demo").join(".env")).unwrap(),
+        "OCTO=1\n"
+    );
+
+    // Seeds kept by the repo's name alone name no owner: with two repos of
+    // that name, they go to neither.
+    fs::remove_dir_all(&seeds).unwrap();
+    let flat = f.root.join(".seeds").join("demo");
+    fs::create_dir_all(&flat).unwrap();
+    fs::write(flat.join(".env"), "WHOSE=1\n").unwrap();
+    f.ok(&f.root, &["create-session", "s3", "other/demo"]);
+    assert!(!f.session("s3").join("demo").join(".env").exists());
+    f.ok(&f.root, &["create-session", "s4", "octo/demo"]);
+    assert!(!f.session("s4").join("demo").join(".env").exists());
+}
+
+#[test]
 fn a_clean_session_is_removed_with_its_branch() {
     let f = Fixture::new();
     let session = f.session_with_demo("s1");
