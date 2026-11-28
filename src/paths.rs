@@ -67,6 +67,9 @@ pub fn create_private_dir(dir: &Path) -> Result<()> {
 /// share a temporary file.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
+/// The deepest folder [`Dir::remove_all`] goes into.
+pub const MAX_DEPTH: usize = 512;
+
 /// A name for a temporary file beside `name`, to be renamed over it: this
 /// write's alone, and not one another program can guess ahead of time to
 /// leave something in its place.
@@ -574,6 +577,66 @@ impl Dir {
         checked(unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) }).map(|_| ())
     }
 
+    /// Lock this folder, `exclusive` or shared with other shared holders,
+    /// waiting for it when `wait`. False when another holds it and `wait`
+    /// is not set. Held until [`Dir::unlock`], or until this `Dir` closes,
+    /// however the process ends.
+    pub fn lock(&self, exclusive: bool, wait: bool) -> std::io::Result<bool> {
+        let kind = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        let nonblock = if wait { 0 } else { libc::LOCK_NB };
+        loop {
+            // SAFETY: `flock` takes no pointers, and the descriptor is this
+            // folder's own.
+            if unsafe { libc::flock(self.0.as_raw_fd(), kind | nonblock) } == 0 {
+                return Ok(true);
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EWOULDBLOCK) if !wait => return Ok(false),
+                _ => return Err(error),
+            }
+        }
+    }
+
+    /// Let go of a [`Dir::lock`].
+    pub fn unlock(&self) -> std::io::Result<()> {
+        // SAFETY: `flock` takes no pointers, and the descriptor is this
+        // folder's own.
+        checked(unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) }).map(|_| ())
+    }
+
+    /// Remove the entry `name` and, for a folder, all it holds, each part
+    /// reached from the folder above it held open: a link is removed, never
+    /// followed. An error for a tree deeper than [`MAX_DEPTH`].
+    pub fn remove_all(&self, name: &str) -> std::io::Result<()> {
+        self.remove_all_at(name, 0)
+    }
+
+    fn remove_all_at(&self, name: &str, depth: usize) -> std::io::Result<()> {
+        if !self.look(name)?.dir {
+            return self.unlink(name);
+        }
+        if depth >= MAX_DEPTH {
+            return Err(std::io::Error::other("too deep to remove"));
+        }
+        let dir = self.at(name)?;
+        loop {
+            let names = dir.names(1024);
+            if names.is_empty() {
+                break;
+            }
+            for child in &names {
+                dir.remove_all_at(child, depth + 1)?;
+            }
+        }
+        self.remove_dir(name)
+    }
+
     /// The names of at most `limit` entries, `.` and `..` aside.
     pub fn names(&self, limit: usize) -> Vec<String> {
         let mut names = Vec::new();
@@ -765,6 +828,42 @@ mod tests {
             fs::read_to_string(dir.path().join("file")).unwrap(),
             "written"
         );
+    }
+
+    #[test]
+    fn removing_a_tree_removes_its_links_and_never_what_they_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("kept"), "kept").unwrap();
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("a").join("b")).unwrap();
+        fs::write(tree.join("a").join("b").join("file"), "x").unwrap();
+        symlink(&outside, tree.join("a").join("link")).unwrap();
+        symlink(outside.join("kept"), tree.join("file-link")).unwrap();
+        Dir::open(dir.path(), false)
+            .unwrap()
+            .remove_all("tree")
+            .unwrap();
+        assert!(!tree.exists());
+        assert_eq!(fs::read_to_string(outside.join("kept")).unwrap(), "kept");
+    }
+
+    #[test]
+    fn a_folder_locked_alone_is_not_locked_again_until_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Dir::open(dir.path(), false).unwrap();
+        let second = Dir::open(dir.path(), false).unwrap();
+        assert!(first.lock(true, false).unwrap());
+        assert!(!second.lock(true, false).unwrap());
+        assert!(!second.lock(false, false).unwrap());
+        drop(first);
+        assert!(second.lock(true, false).unwrap());
+        second.unlock().unwrap();
+        assert!(Dir::open(dir.path(), false)
+            .unwrap()
+            .lock(false, false)
+            .unwrap());
     }
 
     #[test]
