@@ -402,7 +402,8 @@ impl Driver for Orca {
         let cli = driver
             .cli
             .clone()
-            .unwrap_or_else(|| PathBuf::from(default_cli()));
+            .or_else(|| super::trusted_program(default_cli()))
+            .ok_or(Condition::Absent)?;
         let mut command = command(
             &cli,
             driver.home.as_deref(),

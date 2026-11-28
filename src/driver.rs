@@ -1316,6 +1316,31 @@ pub(crate) struct Call<'a> {
     pub max: u64,
 }
 
+/// The program `name` as `PATH` finds it, from folders only root or this
+/// user can change: a folder, or a program in it, that anyone else could
+/// write is passed over, as is a folder named by a relative path. Nothing
+/// when no such folder holds it.
+pub fn trusted_program(name: &str) -> Option<PathBuf> {
+    trusted_program_in(name, &std::env::var_os("PATH")?)
+}
+
+fn trusted_program_in(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` cannot fail and touches no memory.
+    let me = unsafe { libc::geteuid() };
+    let trusted = |meta: &fs::Metadata| {
+        (meta.uid() == me || meta.uid() == 0) && settings::only_its_owner_writes(meta)
+    };
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && trusted(&meta)))
+        .map(|dir| dir.join(name))
+        .find(|program| {
+            fs::metadata(program)
+                .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0 && trusted(&meta))
+        })
+}
+
 /// How the host has a look taken: the box's own `nucleated`, and `podman`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Runner {
@@ -1340,7 +1365,7 @@ impl Runner {
         };
         Some(Runner {
             program,
-            podman: PathBuf::from("podman"),
+            podman: trusted_program("podman").unwrap_or_else(|| PathBuf::from("/usr/bin/podman")),
         })
     }
 
@@ -1644,6 +1669,37 @@ mod tests {
     use super::*;
     use crate::sessions;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn a_program_is_found_only_in_a_folder_no_one_else_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str, mode: u32| {
+            let folder = dir.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("podman");
+            fs::write(&program, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+            folder
+        };
+        let open = folder("open", 0o777);
+        let shared = folder("shared", 0o1777);
+        let loose = folder("loose", 0o755);
+        fs::set_permissions(loose.join("podman"), fs::Permissions::from_mode(0o757)).unwrap();
+        let own = folder("own", 0o755);
+        let path = |folders: &[&Path]| std::env::join_paths(folders).unwrap();
+        let relative = Path::new("own");
+        assert_eq!(
+            trusted_program_in("podman", &path(&[relative, &open, &shared, &loose, &own])),
+            Some(own.join("podman"))
+        );
+        assert_eq!(
+            trusted_program_in("podman", &path(&[&open, &shared, &loose])),
+            None
+        );
+        assert_eq!(trusted_program_in("podman", &path(&[])), None);
+    }
 
     /// A box with one driver environment, `t3`, and one agent environment,
     /// `client-a`, every path inside the test's own folder.

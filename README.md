@@ -626,6 +626,8 @@ WantedBy=default.target
 
 The unit's `PATH` holds the system's own folders only. A `check` command or a
 `driver_cli` that runs a program from anywhere else names it by its full path.
+`podman`, and Orca's program when `driver_cli` is left out, are taken only from
+a folder on `PATH` that no one but root or this user can change.
 Leave out `ProtectSystem`, `ProtectHome` and `PrivateTmp`: in a user unit each
 turns on `PrivateUsers`, and `podman exec` then cannot reach the containers.
 

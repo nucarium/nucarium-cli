@@ -395,16 +395,22 @@ fn check_private(path: &Path) -> Result<()> {
     if meta.uid() != me && meta.uid() != 0 {
         bail!("{} belongs to another user; it is not read", path.display());
     }
-    let mode = meta.mode() & 0o777;
-    let loose =
-        mode & 0o002 != 0 || (mode & 0o020 != 0 && !owners_own_group(meta.uid(), meta.gid()));
-    if loose {
+    if !only_its_owner_writes(&meta) {
+        let mode = meta.mode() & 0o777;
         bail!(
             "{} can be changed by others (mode {mode:o}); it is not read until it is 600 or 644",
             path.display()
         );
     }
     Ok(())
+}
+
+/// Whether no one but the file's owner can write it: not others, and its
+/// group only when that group is the owner's own.
+pub(crate) fn only_its_owner_writes(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mode = meta.mode();
+    mode & 0o002 == 0 && (mode & 0o020 == 0 || owners_own_group(meta.uid(), meta.gid()))
 }
 
 /// Whether group `gid` is the own group of user `uid`: the user's primary
