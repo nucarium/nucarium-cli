@@ -389,6 +389,11 @@ const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// unreadable.
 const MAX_ENTRIES: usize = 100_000;
 
+/// The most files of the user's global config, includes and all, that are
+/// looked through, and the most includes deep, as git goes.
+const MAX_INCLUDED: usize = 64;
+const MAX_INCLUDE_DEPTH: usize = 10;
+
 /// The most of a config file that is read. A real one is a few hundred bytes.
 const MAX_CONFIG: u64 = 1024 * 1024;
 /// The most a call given a time limit may print.
@@ -885,6 +890,9 @@ pub struct Guarded {
     /// credential helpers, for each repository's git folder, read the first
     /// time a call there needs it.
     pins: std::sync::Arc<std::sync::Mutex<PinsKnown>>,
+    /// The files of the user's global config the pins may come from
+    /// ([`Guarded::pinned_from`]), found the first time they are needed.
+    pinned_from: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeSet<PathBuf>>>,
     /// Where each repository's remote is kept, out of the reach of the
     /// sessions that write the repository: fetches and pushes go there,
     /// whatever its config says. Nothing inside a container, whose
@@ -1004,6 +1012,7 @@ impl Guarded {
             stopped_with_caller: false,
             environment: std::env::vars_os().collect(),
             pins: Default::default(),
+            pinned_from: Default::default(),
             remotes: kept_remotes(),
             proxy: None,
             learns: true,
@@ -1134,7 +1143,8 @@ impl Guarded {
     /// otherwise have joined. Read from `/`, includes and all, once for each
     /// repository: an `includeIf "gitdir:…"` in the global config holds for
     /// the one the call runs in. Only the global config is read; the
-    /// repository's own is not.
+    /// repository's own is not, and what an include its state decides
+    /// brings in is left out ([`Guarded::pinned_from`]).
     fn pins(&self, pinned: Option<&Pinned>) -> std::sync::Arc<Vec<OsString>> {
         let key = pinned.map(|pinned| pinned.git_dir.clone());
         let mut known = self
@@ -1153,19 +1163,149 @@ impl Guarded {
             command.arg("--git-dir").arg(&pinned.git_dir);
         }
         command
-            .args(["config", "--includes", "--null", "--list", "--file"])
+            .args(["config", "--includes", "--show-origin", "--null", "--list"])
+            .arg("--file")
             .arg(&self.global);
         let listed = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
             .ok()
             .filter(|out| out.ok)
             .map(|out| out.stdout)
             .unwrap_or_default();
-        let pins = std::sync::Arc::new(pinned_settings(&String::from_utf8_lossy(&listed)));
+        // Each entry follows the file it is from. Only those from the files
+        // a repository's state cannot bring in are kept.
+        let from = self.pinned_from();
+        let listed = String::from_utf8_lossy(&listed);
+        let mut parts = listed.split('\0');
+        let mut kept = Vec::new();
+        while let (Some(origin), Some(entry)) = (parts.next(), parts.next()) {
+            let file = origin
+                .strip_prefix("file:")
+                .map(|file| Path::new("/").join(file));
+            if file
+                .and_then(|file| file.canonicalize().ok())
+                .is_some_and(|file| from.contains(&file))
+            {
+                kept.push(entry);
+            }
+        }
+        let pins = std::sync::Arc::new(pinned_settings(&kept.join("\0")));
         if known.len() >= MAX_PINS_KNOWN {
             known.clear();
         }
         known.insert(key, pins.clone());
         pins
+    }
+
+    /// The files of the user's global config, resolved, whose settings may
+    /// be pinned: the global config, and each file it brings in, at any
+    /// depth, by `include` or by `includeIf "gitdir:…"`, which holds by
+    /// where the repository is. Not one that an `includeIf` of any other
+    /// kind brings in, even by way of others: `onbranch:` and `hasconfig:`
+    /// hold by the branch a repository is on and the remotes its config
+    /// names, which a session can set. Nor, when where one such would lead
+    /// is not known, any but the global config itself.
+    fn pinned_from(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.pinned_from
+            .get_or_init(|| {
+                let global = Path::new("/").join(&self.global);
+                let Ok(global) = global.canonicalize() else {
+                    return Default::default();
+                };
+                let home = self
+                    .environment
+                    .iter()
+                    .find(|(name, _)| name == "HOME")
+                    .map(|(_, value)| PathBuf::from(value));
+                let mut by_place = std::collections::BTreeSet::from([global.clone()]);
+                let mut by_state = std::collections::BTreeSet::new();
+                let mut doubt = false;
+                // Each file, and whether it is reached by way of a condition
+                // a repository's state decides.
+                let mut next = vec![(global.clone(), false, 0)];
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some((file, stated, depth)) = next.pop() {
+                    if !seen.insert((file.clone(), stated)) || seen.len() > MAX_INCLUDED {
+                        doubt |= seen.len() > MAX_INCLUDED;
+                        continue;
+                    }
+                    if stated {
+                        by_state.insert(file.clone());
+                    } else {
+                        by_place.insert(file.clone());
+                    }
+                    if depth >= MAX_INCLUDE_DEPTH {
+                        continue;
+                    }
+                    for (condition, target) in self.includes_of(&file, home.as_deref()) {
+                        let by_where = condition.as_deref().is_none_or(|condition| {
+                            let condition = condition.to_ascii_lowercase();
+                            condition.starts_with("gitdir:") || condition.starts_with("gitdir/i:")
+                        });
+                        match target {
+                            Some(target) => next.push((target, stated || !by_where, depth + 1)),
+                            None => doubt |= !by_where || stated,
+                        }
+                    }
+                }
+                if doubt {
+                    return std::collections::BTreeSet::from([global]);
+                }
+                by_place.difference(&by_state).cloned().collect()
+            })
+            .clone()
+    }
+
+    /// What one file of the user's config includes: each include's
+    /// condition, if it has one, and the file it names, resolved, if that
+    /// is there. Nothing for one where it would lead is not known.
+    fn includes_of(
+        &self,
+        file: &Path,
+        home: Option<&Path>,
+    ) -> Vec<(Option<String>, Option<PathBuf>)> {
+        let mut command = self.command();
+        command
+            .current_dir("/")
+            .args(["config", "--no-includes", "--null", "--list", "--file"])
+            .arg(file);
+        let Some(out) = crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG)
+            .ok()
+            .filter(|out| out.ok)
+        else {
+            return vec![(Some(String::new()), None)];
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut found = Vec::new();
+        for entry in text.split('\0') {
+            let Some((key, value)) = entry.split_once('\n') else {
+                continue;
+            };
+            let Some(rest) = key.strip_suffix(".path") else {
+                continue;
+            };
+            let condition = match rest.split_once('.') {
+                None if rest.eq_ignore_ascii_case("include") => None,
+                Some((section, condition)) if section.eq_ignore_ascii_case("includeif") => {
+                    Some(condition.to_string())
+                }
+                _ => continue,
+            };
+            let named = match value.strip_prefix("~/") {
+                Some(rest) => home.map(|home| home.join(rest)),
+                None if value.starts_with('~') || value.starts_with("%(") => None,
+                None => Some(file.parent().unwrap_or(Path::new("/")).join(value)),
+            };
+            let target = match named {
+                Some(named) => match named.canonicalize() {
+                    Ok(target) => Some(target),
+                    // Not there: git brings in nothing from it.
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            found.push((condition, target));
+        }
+        found
     }
 
     /// The folder a resolved path is held inside, when there is one to
@@ -3011,6 +3151,58 @@ mod tests {
             .unwrap();
         assert!(!listed.ok);
         assert!(marker.exists(), "the user's own ssh was not used");
+    }
+
+    #[test]
+    fn a_users_setting_for_a_pinned_key_that_a_repos_state_brings_in_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (bare, guarded) = nucleus(&root, "https://elsewhere.example/web.git");
+        plain_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/chosen"]);
+        let marker = root.join("the-users-ssh-ran");
+        let ssh = root.join("users-ssh");
+        std::fs::write(
+            &ssh,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let scoped = root.join("scoped.cfg");
+        std::fs::write(
+            &scoped,
+            format!("[core]\n\tsshCommand = {}\n", ssh.display()),
+        )
+        .unwrap();
+        // Brought in by the branch the repo is on, by a remote its config
+        // names, or by way of another file one of those brings in.
+        let middle = root.join("middle.cfg");
+        std::fs::write(&middle, "[include]\n\tpath = scoped.cfg\n").unwrap();
+        for (condition, file) in [
+            ("onbranch:chosen", "scoped.cfg"),
+            (
+                "hasconfig:remote.*.url:https://elsewhere.example/**",
+                "scoped.cfg",
+            ),
+            ("onbranch:chosen", "middle.cfg"),
+        ] {
+            let global = root.join("global.cfg");
+            std::fs::write(
+                &global,
+                format!("[includeIf \"{condition}\"]\n\tpath = {file}\n"),
+            )
+            .unwrap();
+            let mut enforcing = guarded(Vetting::Enforce);
+            enforcing.global = global;
+            let listed = Git::Guarded(enforcing)
+                .try_bare(&bare, &["ls-remote", "ssh://example.invalid/web.git"])
+                .unwrap();
+            assert!(!listed.ok);
+            assert!(
+                !marker.exists(),
+                "{condition} {file}: the repo chose the ssh"
+            );
+        }
     }
 
     #[test]
