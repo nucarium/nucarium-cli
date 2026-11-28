@@ -80,9 +80,15 @@ in the shape `nucleate available` uses, `{ "repo", "label", "bare" }`, with
 and name are capitalised, finds it and changes nothing.
 
 `<url>` is an address git reaches over https or ssh: `https://…`, `ssh://…` or
-`git@host:path`. A folder on this machine, a `file://` address, `git://`, and
-`http://` to anywhere but this machine are refused, and nothing is made: see
-[Git in session repos](#git-in-session-repos).
+`git@host:path`. A folder on this machine, a `file://` address, `git://`,
+`http://` to anywhere but this machine, and ssh to this machine are refused,
+and nothing is made: see [Git in session repos](#git-in-session-repos).
+
+The address is kept, apart from the repo, in `~/.cache/nucleated/remotes/`.
+Every fetch and push `nucleate` and the daemon make for the repo goes there,
+whatever the repo's config says later. A repo cloned before this was kept
+keeps the address its config has the first time it is fetched or pushed. To
+move a repo to another address, clone it again.
 
 A repo is available when its clone exists. Its label is `owner/name`, and two
 owners' repos of the same name live side by side. `<owner>` is the repo's
@@ -1450,13 +1456,21 @@ there:
   and `nucleate` write, and the branch keys `nucleate hook-create` adds for
   each session. A `remote.<name>.url` must be an address git reaches over
   https or ssh (`https://…`, `ssh://…`, `git@host:path`; `http://` only to
-  this machine), or the repo is refused: a remote that is a folder on this machine has a push run that
-  folder's hooks and lets a fetch read any repo on the box, and `ext::` and
-  the like name a program outright. A repo's `credential.*` and `url.*.insteadOf` are not on the
+  this machine, and ssh never to it), or the repo is refused: a remote that is a folder on this machine has a push run that
+  folder's hooks and lets a fetch read any repo on the box, ssh to this
+  machine does the same, and `ext::` and the like name a program outright.
+  Fetches and pushes go to the address kept for the repo when it was cloned
+  (see [Layout](#layout)), not to the one in its config. A repo's `credential.*` and `url.*.insteadOf` are not on the
   list: a fetch uses the agent user's own credential helper and rewrites, from
   the global config below, and never a repo's. Where a `github_token_file` is
   set, the helper for `https://github.com` is replaced on the command line by
   one that reads that file; only the file's path is on the command line.
+- It refuses a repo whose git folder holds a link where git writes or reads
+  through one (`FETCH_HEAD`, `ORIG_HEAD`, `HEAD`, `index`, `packed-refs`,
+  `shallow`, `config`, `config.worktree`, `logs` and anything under it,
+  `refs`, `objects`, `info`, `worktrees`), and one with
+  `objects/info/alternates`, which reads another repo's objects as its own.
+  A fetch never writes `FETCH_HEAD`.
 - It refuses a worktree with no `.git` of its own, or one whose `.git`, or
   whose `commondir`, leads outside the nucleus's `.repos/`, or nowhere. It
   then hands git a worktree's folders as it checked them, so a worktree's
@@ -1481,12 +1495,27 @@ there:
   `GIT_ATTR_NOSYSTEM=1`), with its own global config (the one its environment
   names in `GIT_CONFIG_GLOBAL`, else `~/.gitconfig`), and with
   `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
-  `core.attributesFile=/dev/null`, `diff.ignoreSubmodules=all`,
-  `protocol.file.allow=never` and `protocol.ext.allow=never` on the
+  `core.attributesFile=/dev/null`, `diff.ignoreSubmodules=all`, and
+  `protocol.allow=never` with only `https`, `ssh` and `http` allowed, on the
   command line, where they win over anything in a repo. That is why `core.hooksPath` may be set: it does nothing.
-  The two `protocol` settings also hold for your own global config: a
+  The `protocol` settings also hold for your own global config: a
   `url.*.insteadOf` there that sends a remote to a folder on this machine no
   longer works for `nucleate` and the daemon.
+- It also gives, on the command line, `core.sshCommand`, `core.askPass`,
+  `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`,
+  `push.recurseSubmodules` and `submodule.recurse` the values your global
+  config gives them (or git's defaults), and empties git's list of credential
+  helpers before putting back the ones your global config names. A repo's
+  own settings for these never count, even if git reads them.
+- It starts git with none of its caller's environment but `PATH`, `HOME`,
+  `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`,
+  `XDG_CONFIG_HOME`, `SSH_AUTH_SOCK`, `GNUPGHOME`, the proxy variables,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_AUTHOR_*`, `GIT_COMMITTER_*`,
+  `EMAIL`, `GH_TOKEN` and `GITHUB_TOKEN`. `GIT_SSH_COMMAND`, `GIT_ASKPASS`,
+  `GIT_ALLOW_PROTOCOL` and the rest are left out.
+- Each call stops after 30 minutes; a fetch or push the daemon makes on its
+  own schedule stops after 5, so a remote that never answers holds up no
+  other repo for long.
 
 `nucleate` always enforces the check; `vetting` in the daemon's config does
 not change it. A command that would run git in a refused repo fails with
@@ -1508,9 +1537,11 @@ count; with the count off, only the log has it. The heartbeat itself is never
 held up by it.
 
 The check runs just before each call, so a session that rewrites a repo's
-config, or adds a `commondir` to a bare repo, between the check and git's own
-read of it could still slip past it. The overrides on the command line hold
-either way.
+config, or adds a `commondir` or a link to a bare repo, between the check and
+git's own read of it could still slip past it. The settings on the command
+line, and the address kept for the repo, hold either way; a filter, diff or
+merge driver, a `url.*.insteadOf` or an `http.*` setting such a config names
+does not.
 
 **Checking a box before enforcing.** A repo set up by hand or by another tool
 may hold a key that is not on the list (`submodule.*`, `pull.rebase`, `lfs.*`,

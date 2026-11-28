@@ -2663,13 +2663,11 @@ fn a_snapshot_is_signed_where_the_box_signs_its_commits_and_not_where_it_does_no
     assert_eq!(boxed.host_git(), Vec::<String>::new());
 }
 
-/// Put a link in place of the `web` worktree's `HEAD`, as a container can.
-fn head_behind_a_link(rig: &Rig) {
+/// Put what names no commit in the `web` worktree's `HEAD`, as a
+/// container can. (A link there is refused before git runs at all.)
+fn head_out_of_shape(rig: &Rig) {
     let head = rig.bare().join("worktrees/web/HEAD");
-    let elsewhere = rig.home.dir.join("elsewhere-HEAD");
-    fs::copy(&head, &elsewhere).unwrap();
-    fs::remove_file(&head).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &head).unwrap();
+    fs::write(&head, "not a ref\n").unwrap();
 }
 
 #[test]
@@ -2693,7 +2691,7 @@ fn a_snapshot_says_git_failed_where_it_did_and_a_push_refused_where_one_was() {
     assert_eq!(entry["reason"], "the push was refused", "{entry}");
     fs::rename(&away, &rig.upstream).unwrap();
     // Git cannot even start on it: nothing is pushed, and it says so.
-    head_behind_a_link(rig);
+    head_out_of_shape(rig);
     let out = boxed.job("snapshot", &[], None);
     let entry = &stdout_json(&out)[0]["worktrees"][0];
     assert_eq!(entry["action"], "failed", "{entry}");
@@ -2709,7 +2707,7 @@ fn cleanup_says_a_worktree_whose_git_data_is_out_of_shape_could_not_be_read() {
     let rig = &boxed.rig;
     rig.configure_in_container("[housekeeping]\ncleanup_min_age = \"0s\"\n");
     rig.session("fix-login");
-    head_behind_a_link(rig);
+    head_out_of_shape(rig);
     let out = boxed.job("cleanup", &["--dry-run"], None);
     let report = &stdout_json(&out)[0];
     assert_eq!(

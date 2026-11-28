@@ -980,7 +980,8 @@ pub(crate) fn snapshot_core(git: &git::Git, worktree: &Path, how: &Snapping) -> 
     }
     let commit = wip_commit(git, worktree, &tree, &branch, how.now)?;
     let refspec = format!("{commit}:{reference}");
-    let pushed = transfer::push(git, worktree, &["-q", "--force", "origin", &refspec], None)?;
+    let args = ["-q", "--force", "origin", &refspec];
+    let pushed = transfer::push(git, worktree, &args, Some(transfer::LIMIT))?;
     if !pushed.ok {
         return Ok(Snapped::Failed {
             branch,
