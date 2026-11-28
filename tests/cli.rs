@@ -960,6 +960,80 @@ fn a_create_hook_git_refuses_leaves_no_folder_behind() {
         .is_none());
 }
 
+/// A folder holding a `git` that stops nucleate the way a timeout does:
+/// once `git worktree add` is done, the `nucleate` that ran it is killed.
+fn stopping_git(f: &Fixture) -> PathBuf {
+    let real = String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let bin = f.home.join("stopping-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+         *\" worktree add \"*)\n\
+         \t'{real}' \"$@\"; kill -9 $PPID; exit 1 ;;\n\
+         esac\n\
+         exec '{real}' \"$@\"\n"
+    );
+    let git = bin.join("git");
+    fs::write(&git, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[test]
+fn a_create_hook_stopped_part_way_leaves_nothing_in_the_way_of_the_next() {
+    let f = Fixture::new();
+    let checkout = f.session_with_demo("s1").join("demo");
+    let payload = format!(r#"{{"name":"helper","cwd":"{}"}}"#, checkout.display());
+    let checkouts = f.root.join(".seeds").join(".checkouts");
+
+    let mut command = f.command(&f.root, &["hook-create"]);
+    with_path_first(&mut command, &stopping_git(&f));
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    // What the stopped checkout left.
+    let listed = f.git(&f.bare(), &["worktree", "list", "--porcelain"]);
+    assert!(listed
+        .lines()
+        .any(|line| line.starts_with(&format!("worktree {}", checkouts.display()))));
+
+    let out = f.with_stdin(&f.root, &["hook-create"], &payload);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let made = f.session("s1").join(".subworktrees").join("helper-demo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        made.display().to_string()
+    );
+    assert!(fs::read_dir(&checkouts).unwrap().next().is_none());
+    let listed = f.git(&f.bare(), &["worktree", "list", "--porcelain"]);
+    assert!(!listed
+        .lines()
+        .any(|line| line.starts_with(&format!("worktree {}", checkouts.display()))));
+    assert!(listed
+        .lines()
+        .any(|line| line == format!("worktree {}", made.display())));
+}
+
 #[test]
 fn the_remove_hook_leaves_a_session_with_unsaved_work() {
     let f = Fixture::new();
