@@ -90,6 +90,8 @@ whatever the repo's config says later. The first housekeeping run after an
 upgrade keeps, for each repo already there, the address its config has then;
 after that, a repo `nucleate clone` did not make has no address, and is
 never fetched or pushed. A repo moved to its owner folder keeps its address.
+In a container, no address is kept: fetches and pushes go to the repo's
+`origin`.
 To move a repo to another address, clone it again.
 
 A repo is available when its clone exists. Its label is `owner/name`, and two

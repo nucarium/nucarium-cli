@@ -874,16 +874,37 @@ fn short_name(path: &Path) -> String {
     name.strip_suffix(".git").unwrap_or(&name).to_string()
 }
 
-/// Where the remotes of this machine's repositories are kept: `remotes` in
-/// the folder of the daemon's config file, which no session's sandbox can
-/// read or write.
+/// Where the remotes of this machine's repositories are kept: on the host,
+/// `remotes` in the folder of the daemon's config file, which no session's
+/// sandbox can read or write. In a container, nowhere: its agent is root
+/// there, so nothing in it is out of the agent's reach, and the folder of
+/// its config file is mounted read-only. There, a repository's remote is
+/// `origin`, as its config says ([`Remote::Origin`]).
 pub fn remotes_dir(config_file: &Path) -> Option<PathBuf> {
+    if in_container() {
+        return None;
+    }
     config_file.parent().map(|dir| dir.join("remotes"))
+}
+
+/// Whether this program runs in a container: Podman marks one with
+/// `/run/.containerenv`, Docker with `/.dockerenv`. No session on the host
+/// can make either.
+fn in_container() -> bool {
+    #[cfg(test)]
+    if let Some(contained) = tests::CONTAINED.with(std::cell::Cell::get) {
+        return contained;
+    }
+    Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
 }
 
 fn kept_remotes() -> Option<remotes::Remotes> {
     let config_file = crate::settings::config_path().ok()?;
-    remotes_dir(&config_file).map(remotes::Remotes::at)
+    kept_remotes_beside(&config_file)
+}
+
+fn kept_remotes_beside(config_file: &Path) -> Option<remotes::Remotes> {
+    remotes_dir(config_file).map(remotes::Remotes::at)
 }
 
 /// True once [`adopt_remotes`] has run for the remotes kept in `dir`.
@@ -1612,6 +1633,13 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::{allowed, refusal, remote_address, Git, Guarded, Reason, Vetting};
+
+    thread_local! {
+        /// Whether [`super::in_container`] says this test runs in a
+        /// container, when it is set.
+        pub(super) static CONTAINED: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
@@ -2117,6 +2145,46 @@ mod tests {
             guarded
         };
         (bare, guarded)
+    }
+
+    #[test]
+    fn in_a_container_with_a_read_only_config_folder_git_still_clones_and_fetches() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let url = serves(&upstream(&root.join("served")));
+        let (bare, guarded) = nucleus(&root, &url);
+        // The folder of the config file, read-only, as a container's
+        // nucleated-hook mount is.
+        let folder = root.join("nucleated-hook");
+        std::fs::create_dir(&folder).unwrap();
+        let config = folder.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let run = |contained: bool| {
+            CONTAINED.set(Some(contained));
+            let mut guarded = guarded(Vetting::Enforce);
+            guarded.remotes = super::kept_remotes_beside(&config);
+            let git = Git::Guarded(guarded);
+            let kept = git.keep_remote(&bare, &url);
+            let fetched =
+                crate::repos::transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30));
+            (kept, fetched)
+        };
+        let in_container = run(true);
+        let on_host = run(false);
+        CONTAINED.set(None);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // In a container, a clone keeps nothing and a fetch goes to origin.
+        in_container.0.unwrap();
+        let fetched = in_container.1.unwrap();
+        assert!(fetched.ok, "{}", fetched.stderr);
+        assert!(!folder.join("remotes").exists());
+        // On the host, a folder the remotes cannot be kept in is never
+        // passed over for the repo's own config.
+        assert!(on_host.0.is_err());
+        assert!(on_host.1.map_or(true, |fetched| !fetched.ok));
     }
 
     #[test]
