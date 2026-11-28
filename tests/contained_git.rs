@@ -15,7 +15,9 @@
 mod common;
 
 use common::gate::{self, mark, MARK};
-use common::{contract, git, remote_of, run, stderr, stdout_json, Mock, Reply, Request, Rig};
+use common::{
+    contract, git, install_program, remote_of, run, stderr, stdout_json, Mock, Reply, Request, Rig,
+};
 use nucleate::driver::{END_GRACE, END_LIMIT};
 use nucleate::envelope::{unix_ms, Draft, Envelope, EventType};
 use nucleate::reporter::{Counts, Reporter};
@@ -40,12 +42,7 @@ struct Boxed {
 }
 
 fn script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let fresh = path.with_extension("new");
-    fs::write(&fresh, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::rename(&fresh, path).unwrap();
+    install_program(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
 fn boxed() -> Boxed {

@@ -10,7 +10,7 @@
 mod common;
 
 use common::gate::{self, mark, MARK};
-use common::{contract, run, stderr, Rig, CLIENT_A_CONTAINER_UNIT};
+use common::{contract, install_program, run, stderr, Rig, CLIENT_A_CONTAINER_UNIT};
 use nucleate::driver::{Condition, Memory, END_GRACE, END_LIMIT, LOOK_LIMIT};
 use serde_json::{json, Value};
 use std::fs;
@@ -31,12 +31,7 @@ struct Boxed {
 }
 
 fn stand_in(path: &Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let fresh = path.with_extension("new");
-    fs::write(&fresh, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::rename(&fresh, path).unwrap();
+    install_program(path, &format!("#!/bin/sh\n{script}\n"));
 }
 
 fn boxed() -> Boxed {

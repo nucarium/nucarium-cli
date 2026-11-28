@@ -12,7 +12,8 @@
 mod common;
 
 use common::{
-    contract, files_under, gate, git, run, stderr, stdout_json, Rig, CLIENT_A_CONTAINER_UNIT,
+    contract, files_under, gate, git, install_program, run, stderr, stdout_json, Rig,
+    CLIENT_A_CONTAINER_UNIT,
 };
 use nucleate::driver::{self, Condition, Memory, Phase};
 use nucleate::reporter::Reporter;
@@ -94,19 +95,12 @@ impl Orca {
     /// Put a program where the config says Orca's is. It writes down its
     /// arguments and every `ORCA_` variable it was given, then does `does`.
     fn stand_in(&self, does: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::create_dir_all(self.cli.parent().unwrap()).unwrap();
         let script = format!(
             "#!/bin/sh\nANSWER='{}'\n{{ echo \"argv: $*\"; env | grep '^ORCA_' | sort; }} >> '{}'\n{does}\n",
             self.answer.display(),
             self.calls.display(),
         );
-        // Written beside and moved into place: a program being written
-        // cannot be run.
-        let fresh = self.cli.with_extension("new");
-        fs::write(&fresh, script).unwrap();
-        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::rename(&fresh, &self.cli).unwrap();
+        install_program(&self.cli, &script);
     }
 
     /// A fixture as Orca would print it on this box.
@@ -1233,4 +1227,41 @@ fn a_link_in_place_of_a_container_nucleuss_sessions_is_not_taken_for_them() {
     // Left out of the count, so the count is not known; not taken for a
     // session folder of the nucleus.
     assert_eq!(memory.uncounted_worktrees, 1);
+}
+
+/// Every test puts its stand-ins in place while the tests beside it start
+/// programs on threads of their own. A stand-in is still started the moment
+/// it is in place, as a look starts the stand-in `podman` it just wrote.
+#[test]
+fn a_stand_in_starts_the_moment_it_is_in_place_while_other_threads_start_programs() {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let others: Vec<_> = (0..4)
+        .map(|_| {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let _ = Command::new("true").status();
+                }
+            })
+        })
+        .collect();
+    let refused: Vec<String> = (0..300)
+        .filter_map(|n| {
+            let program = dir.path().join(format!("stand-in-{n}"));
+            install_program(&program, "#!/bin/sh\nexit 0\n");
+            match Command::new(&program).status() {
+                Ok(status) if status.success() => None,
+                other => Some(format!("{n}: {other:?}")),
+            }
+        })
+        .collect();
+    done.store(true, Ordering::Relaxed);
+    for other in others {
+        other.join().unwrap();
+    }
+    assert!(refused.is_empty(), "{refused:?}");
 }
