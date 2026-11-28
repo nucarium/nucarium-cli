@@ -58,6 +58,7 @@ Everything lives under one workspace root:
     <repo>/                a linked worktree on branch workspace/<session>
   .seeds/<owner>/<repo>/   untracked files to copy into new worktrees
   .seeds/_/<repo>/         the same, for a repo with no GitHub owner
+  .seeds/.checkouts/       where a new worktree is checked out before it moves to its session
 ```
 
 Create a nucleus and make a repository available:

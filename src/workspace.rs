@@ -46,6 +46,52 @@ const WORKTREE_INCLUDE: &str = ".worktreeinclude";
 const MAX_INCLUDE: u64 = 64 * 1024;
 /// The most one seed file may hold: an `.env`, a local config.
 const MAX_SEED: u64 = 64 * 1024 * 1024;
+/// The most of a worktree's `.git` file that is read: one line.
+const MAX_POINTER: u64 = 4096;
+/// Where in `.seeds` new worktrees are checked out: see [`Staging`].
+const CHECKOUTS: &str = ".checkouts";
+
+/// A folder of nucleate's own, `.seeds/.checkouts` in the nucleus, where
+/// git checks a worktree out before it is moved into a session. A sandboxed
+/// session cannot write `.seeds`, so nothing on the path git is given there
+/// can be swapped for a link. Each checkout has a folder of its own,
+/// removed when done.
+struct Staging {
+    above: paths::Dir,
+    name: String,
+    dir: paths::Dir,
+    path: PathBuf,
+}
+
+impl Staging {
+    /// One in the nucleus whose seeds are at `seeds`, if that folder is
+    /// there, is not a link and is on the volume `device` is, so that the
+    /// worktree can be moved from it. None otherwise.
+    fn new(seeds: &Path, device: u64) -> Option<Staging> {
+        let above = paths::Dir::open(seeds, false)
+            .ok()?
+            .at_or_make(CHECKOUTS, 0o700)
+            .ok()?;
+        if above.identity().ok()?.0 != device {
+            return None;
+        }
+        let name = paths::temporary_name("checkout");
+        above.make_dir(&name, 0o700).ok()?;
+        let dir = above.at(&name).ok()?;
+        Some(Staging {
+            path: seeds.join(CHECKOUTS).join(&name),
+            above,
+            name,
+            dir,
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = self.above.remove_dir(&self.name);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoInfo {
@@ -1172,7 +1218,7 @@ impl Workspace {
             }));
         }
         let child = session.join(&item.repo);
-        if child.exists() {
+        if held.look(&item.repo).is_ok() {
             bail!(
                 "{} already exists but is not in the manifest",
                 child.display()
@@ -1198,33 +1244,34 @@ impl Workspace {
                 .try_bare(&item.bare, &["show-ref", "--verify", "-q", &reference])?
                 .ok)
         };
-        let child_arg = child.to_string_lossy().to_string();
-        if has(format!("refs/heads/{branch}"))? {
-            self.git
-                .bare(&item.bare, &["worktree", "add", &child_arg, &branch])?;
+        let upstream = format!("origin/{branch}");
+        let start = format!("origin/{default}");
+        let (before, after): (Vec<&str>, Vec<&str>) = if has(format!("refs/heads/{branch}"))? {
+            (vec![], vec![&branch])
         } else if has(format!("refs/remotes/origin/{branch}"))? {
-            let upstream = format!("origin/{branch}");
-            self.git.bare(
-                &item.bare,
-                &[
-                    "worktree", "add", "-b", &branch, "--track", &child_arg, &upstream,
-                ],
-            )?;
+            (vec!["-b", &branch, "--track"], vec![&upstream])
         } else {
-            let start = format!("origin/{default}");
-            self.git.bare(
-                &item.bare,
-                &["worktree", "add", "-b", &branch, &child_arg, &start],
-            )?;
-        }
-        self.copy_includes(&item, &child)?;
+            (vec!["-b", &branch], vec![&start])
+        };
+        let base = self.check_out(
+            &item.bare,
+            &held,
+            &item.repo,
+            &child,
+            &before,
+            &after,
+            |at| {
+                self.copy_includes(&item, at)?;
+                self.git.tree(at, &["rev-parse", "HEAD"])
+            },
+        )?;
 
         let info = RepoInfo {
             label: item.label.clone(),
             bare: item.bare.clone(),
             path: child.clone(),
             branch,
-            base: self.git.tree(&child, &["rev-parse", "HEAD"])?,
+            base,
         };
         manifest.repos.insert(item.repo.clone(), info.clone());
         Self::save_manifest(&held, &manifest)?;
@@ -1889,33 +1936,162 @@ impl Workspace {
             .ok_or_else(|| anyhow!("not inside a repo of the session: {}", start.display()))
     }
 
-    /// Make the empty folder a subagent's worktree goes in, in the session
-    /// `held`: `.subworktrees` made if it is not there, and refused if it is a
-    /// link or anything but a folder. An empty folder already there is used,
-    /// as git would. Returns the folder's device and inode.
-    fn make_subworktree(held: &paths::Dir, folder: &str) -> Result<(u64, u64)> {
-        let subs = held
-            .at_or_make(SUBWORKTREES, 0o777)
-            .with_context(|| format!("{SUBWORKTREES} is not a folder of the session"))?;
-        match subs.make_dir(folder, 0o777) {
+    /// The folder subagents' worktrees go in, in the session `held`:
+    /// `.subworktrees`, made if it is not there, and refused if it is a link
+    /// or anything but a folder.
+    fn subworktrees(held: &paths::Dir) -> Result<paths::Dir> {
+        held.at_or_make(SUBWORKTREES, 0o777)
+            .with_context(|| format!("{SUBWORKTREES} is not a folder of the session"))
+    }
+
+    /// Check out a worktree of `bare` as the entry `name` of `into`, a
+    /// folder of a session held open, whose path is `path`: `git worktree
+    /// add <before> <path> <after>`. `ready` runs on the worktree before it
+    /// is in the session. An empty folder already there is used, as git
+    /// would.
+    ///
+    /// Git goes by a path, and a session can swap a folder on that path for
+    /// a link and back while git runs. So git checks out in a folder of
+    /// nucleate's own that a session cannot write, on the same volume, the
+    /// worktree is moved into the folder held open, never through a link,
+    /// and then the two files that say where it is are written.
+    #[allow(clippy::too_many_arguments)]
+    fn check_out<T>(
+        &self,
+        bare: &Path,
+        into: &paths::Dir,
+        name: &str,
+        path: &Path,
+        before: &[&str],
+        after: &[&str],
+        ready: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        match into.make_dir(name, 0o777) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(error).with_context(|| format!("making {SUBWORKTREES}/{folder}"))
+                return Err(error).with_context(|| format!("making {}", path.display()))
             }
             _ => {}
         }
-        let made = subs
-            .at(folder)
-            .with_context(|| format!("{SUBWORKTREES}/{folder} is not a folder"))?;
+        let made = into
+            .at(name)
+            .with_context(|| format!("{} is not a folder", path.display()))?;
         if !made.names(1).is_empty() {
-            bail!("{SUBWORKTREES}/{folder} already exists");
+            bail!("{} already exists", path.display());
         }
-        Ok(made.identity()?)
+        let checked_out = match Staging::new(&self.seeds_dir, made.identity()?.0) {
+            Some(staging) => {
+                self.check_out_staged(&staging, bare, into, name, path, before, after, ready)
+            }
+            None => self.check_out_in_place(bare, into, &made, name, path, before, after, ready),
+        };
+        if checked_out.is_err() {
+            // The folder made for it, if it is still there and empty.
+            let _ = into.remove_dir(name);
+        }
+        checked_out
     }
 
-    /// Whether `path`, followed as git follows it, is the folder `identity`.
-    fn is_folder(path: &Path, identity: (u64, u64)) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == identity)
+    /// The rest of [`Workspace::check_out`], with a folder of nucleate's own
+    /// to check out in.
+    #[allow(clippy::too_many_arguments)]
+    fn check_out_staged<T>(
+        &self,
+        staging: &Staging,
+        bare: &Path,
+        into: &paths::Dir,
+        name: &str,
+        path: &Path,
+        before: &[&str],
+        after: &[&str],
+        ready: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let at = staging.path.join(name);
+        let at_arg = at.to_string_lossy().to_string();
+        let mut args = vec!["worktree", "add"];
+        args.extend(before);
+        args.push(&at_arg);
+        args.extend(after);
+        self.git.bare(bare, &args)?;
+        let done = (|| {
+            let admin = Self::admin_of(bare, &at)?;
+            let value = ready(&at)?;
+            // Git's record of the worktree, reached from the repos held
+            // open, never through a link. Locked while the worktree moves,
+            // so that a prune meanwhile leaves it.
+            let record = paths::Dir::beneath(&self.repos_dir.canonicalize()?, &admin)?;
+            record.replace_shared("locked", b"moving into its session\n")?;
+            let moved = (|| -> Result<()> {
+                staging
+                    .dir
+                    .rename_to(name, into, name)
+                    .with_context(|| format!("moving the worktree to {}", path.display()))?;
+                let pointer = format!("gitdir: {}\n", admin.display());
+                into.at(name)?.replace_shared(".git", pointer.as_bytes())?;
+                let back = format!("{}\n", path.join(".git").display());
+                record.replace_shared("gitdir", back.as_bytes())?;
+                Ok(())
+            })();
+            let _ = record.unlink("locked");
+            moved.map(|()| value)
+        })();
+        if done.is_err() && staging.dir.look(name).is_ok() {
+            let _ = self
+                .git
+                .try_bare(bare, &["worktree", "remove", "--force", &at_arg]);
+        }
+        done
+    }
+
+    /// As [`Workspace::check_out`], for a nucleus with no `.seeds`, or one
+    /// on another volume than its sessions: git checks out at `path`, and a
+    /// worktree not in the folder `made`, held open, afterwards is removed
+    /// and refused. What git wrote through a link swapped in meanwhile
+    /// stays where it went.
+    #[allow(clippy::too_many_arguments)]
+    fn check_out_in_place<T>(
+        &self,
+        bare: &Path,
+        into: &paths::Dir,
+        made: &paths::Dir,
+        name: &str,
+        path: &Path,
+        before: &[&str],
+        after: &[&str],
+        ready: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let path_arg = path.to_string_lossy().to_string();
+        let mut args = vec!["worktree", "add"];
+        args.extend(before);
+        args.push(&path_arg);
+        args.extend(after);
+        self.git.bare(bare, &args)?;
+        let still = |now: paths::Dir| Ok(now.identity()? == made.identity()?);
+        let landed = made.look(".git").is_ok() && into.at(name).and_then(still).unwrap_or(false);
+        if !landed {
+            let _ = self
+                .git
+                .try_bare(bare, &["worktree", "remove", "--force", &path_arg]);
+            bail!("the worktree did not land inside the session");
+        }
+        ready(path)
+    }
+
+    /// The folder in `bare` that keeps the worktree at `at`, as its `.git`
+    /// file names it: `<bare>/worktrees/<id>`.
+    fn admin_of(bare: &Path, at: &Path) -> Result<PathBuf> {
+        let file = at.join(".git");
+        let text = paths::read_plain(&file, MAX_POINTER)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let named = text
+            .trim_end_matches(['\n', '\r'])
+            .strip_prefix("gitdir: ")
+            .ok_or_else(|| anyhow!("{} names no git folder", file.display()))?;
+        let admin = at.join(named).canonicalize()?;
+        let worktrees = bare.canonicalize()?.join("worktrees");
+        if admin.parent() != Some(worktrees.as_path()) {
+            bail!("git keeps the worktree outside {}", worktrees.display());
+        }
+        Ok(admin)
     }
 
     /// `WorktreeCreate`: make the folder and return its path (the only thing printed).
@@ -1954,23 +2130,18 @@ impl Workspace {
             // the session is not on.
             let start = self.git.tree(&top, &["rev-parse", "HEAD"])?;
             let folder = format!("{name}-{leaf}");
-            let made = Self::make_subworktree(&self.hold_session(&root)?, &folder)?;
+            let subs = Self::subworktrees(&self.hold_session(&root)?)?;
             let target = root.join(SUBWORKTREES).join(&folder);
             let branch = format!("{}/{name}", self.config.branch_prefix);
-            let target_arg = target.to_string_lossy().to_string();
-            self.git.bare(
+            self.check_out(
                 Path::new(&common),
-                &["worktree", "add", "-b", &branch, &target_arg, &start],
+                &subs,
+                &folder,
+                &target,
+                &["-b", &branch],
+                &[&start],
+                |_| Ok(()),
             )?;
-            // Git was given a path, and went by it: the checkout must be in
-            // the folder made for it, not one a link swapped in since leads to.
-            if !Self::is_folder(&target, made) {
-                let _ = self.git.try_bare(
-                    Path::new(&common),
-                    &["worktree", "remove", "--force", &target_arg],
-                );
-                bail!("the worktree did not land inside the session");
-            }
             return Ok(target);
         }
         self.create_session(name, defaults)

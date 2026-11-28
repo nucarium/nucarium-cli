@@ -70,7 +70,7 @@ static WRITES: AtomicU64 = AtomicU64::new(0);
 /// A name for a temporary file beside `name`, to be renamed over it: this
 /// write's alone, and not one another program can guess ahead of time to
 /// leave something in its place.
-fn temporary_name(name: &str) -> String {
+pub(crate) fn temporary_name(name: &str) -> String {
     let mut bytes = [0u8; 8];
     // Without system randomness the name is still this write's own; it is
     // only guessable, and a file made under it never replaces what is there.
@@ -540,6 +540,24 @@ impl Dir {
             let _ = self.unlink(&tmp);
         }
         renamed.map(|_| ())
+    }
+
+    /// Move the entry `name` of this folder to the entry `to` of the folder
+    /// `into`, both held open, so neither end is reached through a link. An
+    /// empty folder at `to` is replaced by a folder; a link there is not
+    /// followed, and replacing it with a folder fails.
+    pub fn rename_to(&self, name: &str, into: &Dir, to: &str) -> std::io::Result<()> {
+        let (from, to) = (c_string(name.as_bytes())?, c_string(to.as_bytes())?);
+        // SAFETY: descriptors these folders own, and two valid C strings.
+        checked(unsafe {
+            libc::renameat(
+                self.0.as_raw_fd(),
+                from.as_ptr(),
+                into.0.as_raw_fd(),
+                to.as_ptr(),
+            )
+        })
+        .map(|_| ())
     }
 
     /// Remove an entry. A link is removed, never what it names; a folder is

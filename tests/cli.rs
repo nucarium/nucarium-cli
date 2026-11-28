@@ -29,6 +29,7 @@ impl Fixture {
         fs::create_dir_all(&upstream).unwrap();
         fs::create_dir_all(root.join(".repos")).unwrap();
         fs::create_dir_all(root.join(".worktrees")).unwrap();
+        fs::create_dir_all(root.join(".seeds")).unwrap();
         let fixture = Fixture {
             _tmp: tmp,
             home,
@@ -772,6 +773,191 @@ fn the_create_hook_inside_a_session_never_checks_out_outside_it() {
         f.git(&f.bare(), &["branch", "--list", "workspace/helper"]),
         ""
     );
+}
+
+/// A folder holding a `git` that acts as an agent racing nucleate: while
+/// `git worktree add` runs, `swapped` is moved aside and a link to
+/// `outside` put in its place, and once git is done the folder is put back,
+/// so a look at the path afterwards finds nothing wrong.
+fn racing_git(f: &Fixture, swapped: &Path, outside: &Path) -> PathBuf {
+    let real = String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let bin = f.home.join("racing-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+         *\" worktree add \"*)\n\
+         \tmv '{swapped}' '{swapped}.aside' && ln -s '{outside}' '{swapped}'\n\
+         \t'{real}' \"$@\"; rc=$?\n\
+         \trm '{swapped}' && mv '{swapped}.aside' '{swapped}'\n\
+         \texit $rc ;;\n\
+         esac\n\
+         exec '{real}' \"$@\"\n",
+        swapped = swapped.display(),
+        outside = outside.display(),
+    );
+    let git = bin.join("git");
+    fs::write(&git, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn with_path_first(command: &mut Command, bin: &Path) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined = bin.as_os_str().to_os_string();
+    joined.push(":");
+    joined.push(path);
+    command.env("PATH", joined);
+}
+
+#[test]
+fn the_create_hook_checks_out_inside_the_session_while_a_link_is_swapped_in_and_out() {
+    let f = Fixture::new();
+    let session = f.session_with_demo("s1");
+    let checkout = session.join("demo");
+    let outside = f.home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(session.join(".subworktrees")).unwrap();
+    let bin = racing_git(&f, &session.join(".subworktrees"), &outside);
+
+    let payload = format!(r#"{{"name":"helper","cwd":"{}"}}"#, checkout.display());
+    let mut command = f.command(&f.root, &["hook-create"]);
+    with_path_first(&mut command, &bin);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+
+    assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let made = session.join(".subworktrees").join("helper-demo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        made.display().to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(made.join("README.md")).unwrap(),
+        "demo\n"
+    );
+    assert_eq!(
+        f.git(&made, &["rev-parse", "--show-toplevel"]),
+        made.display().to_string()
+    );
+    let listed = f.git(&f.bare(), &["worktree", "list", "--porcelain"]);
+    assert!(listed
+        .lines()
+        .any(|line| line == format!("worktree {}", made.display())));
+    assert!(!listed.lines().any(|line| line.starts_with("locked")));
+}
+
+#[test]
+fn adding_a_repo_checks_out_inside_the_session_while_a_link_is_swapped_in_and_out() {
+    let f = Fixture::new();
+    f.ok(&f.root, &["create-session", "s1"]);
+    let session = f.session("s1");
+    let outside = f.home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let bin = racing_git(&f, &session, &outside);
+
+    let mut command = f.command(&f.root, &["add", "demo", "--session", "s1"]);
+    with_path_first(&mut command, &bin);
+    let out = command.output().unwrap();
+
+    assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let made = session.join("demo");
+    assert_eq!(
+        fs::read_to_string(made.join("README.md")).unwrap(),
+        "demo\n"
+    );
+    assert!(fs::read_dir(f.root.join(".seeds").join(".checkouts"))
+        .unwrap()
+        .next()
+        .is_none());
+    assert_eq!(
+        f.git(&made, &["rev-parse", "--show-toplevel"]),
+        made.display().to_string()
+    );
+    let listed = f.git(&f.bare(), &["worktree", "list", "--porcelain"]);
+    assert!(listed
+        .lines()
+        .any(|line| line == format!("worktree {}", made.display())));
+    assert!(!listed.lines().any(|line| line.starts_with("locked")));
+}
+
+#[test]
+fn without_a_seeds_folder_a_checkout_a_link_sent_elsewhere_is_refused() {
+    let f = Fixture::new();
+    fs::remove_dir(f.root.join(".seeds")).unwrap();
+    let session = f.session_with_demo("s1");
+    let outside = f.home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(session.join(".subworktrees")).unwrap();
+    let bin = racing_git(&f, &session.join(".subworktrees"), &outside);
+
+    let payload = format!(
+        r#"{{"name":"helper","cwd":"{}"}}"#,
+        session.join("demo").display()
+    );
+    let mut command = f.command(&f.root, &["hook-create"]);
+    with_path_first(&mut command, &bin);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn a_create_hook_git_refuses_leaves_no_folder_behind() {
+    let f = Fixture::new();
+    let checkout = f.session_with_demo("s1").join("demo");
+    // The branch the hook would make is there already.
+    f.git(&f.bare(), &["branch", "workspace/helper", "main"]);
+    let payload = format!(r#"{{"name":"helper","cwd":"{}"}}"#, checkout.display());
+    let out = f.with_stdin(&f.root, &["hook-create"], &payload);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(!f
+        .session("s1")
+        .join(".subworktrees")
+        .join("helper-demo")
+        .exists());
+    assert!(fs::read_dir(f.root.join(".seeds").join(".checkouts"))
+        .unwrap()
+        .next()
+        .is_none());
 }
 
 #[test]
