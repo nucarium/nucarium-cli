@@ -1602,11 +1602,11 @@ impl Guarded {
         }
     }
 
-    /// Where git takes `url` to from the repository at `dir`, and where it
-    /// takes it to from no repository, with the user's own config alone:
+    /// Fail unless git takes `url`, from the repository at `dir`, where it
+    /// takes it with the user's own config alone, from no repository: a
     /// `url.*.insteadOf` rewrites an address, and a remote named as the
-    /// address is in its place. A push is given the address as its push
-    /// address as well, which `pushInsteadOf` does not rewrite.
+    /// address is used in its place. A push is given the address as its
+    /// push address as well, which `pushInsteadOf` does not rewrite.
     fn leads_to(&self, dir: &Path, bare: bool, pinned: &Pinned, url: &str) -> Result<()> {
         let args = ["ls-remote", "--get-url", url];
         let mut here = self.based(Some(pinned));
