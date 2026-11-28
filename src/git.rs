@@ -304,6 +304,25 @@ fn holds_no_link(git_dir: &Path) -> Result<(), Reason> {
     Ok(())
 }
 
+/// The entries of a git folder git writes or reads as its own by name,
+/// rather than under a name of its own renamed into place.
+const WRITTEN_BY_NAME: [&str; 5] = ["FETCH_HEAD", "packed-refs", "logs", "refs", "objects"];
+
+/// Refuse a git folder that holds a link at any of [`WRITTEN_BY_NAME`]: for
+/// a repository whose folder is the user's own, as [`holds_no_link`] is for
+/// one in a nucleus.
+fn no_link_where_git_writes(git_dir: &Path) -> Result<(), Reason> {
+    for name in WRITTEN_BY_NAME {
+        match std::fs::symlink_metadata(git_dir.join(name)) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(Reason::Pointer),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Reason::Unreadable),
+        }
+    }
+    Ok(())
+}
+
 /// What a call that ran over its time says, in place of git's complaints.
 pub const TIMED_OUT: &str = "timed out";
 
@@ -1143,13 +1162,22 @@ impl Guarded {
         if !self.inside(&common) {
             return Err(Reason::Pointer);
         }
-        holds_no_link(&git_dir)?;
+        // A driver's worktrees are of the user's own repositories, which the
+        // daemon never fetches into, pushes from or prunes: only the links
+        // git would write through for what it runs there are refused. A
+        // linked hook, say, is left alone, as git runs no hook here.
+        let no_link = match self.repos {
+            Some(_) => holds_no_link,
+            None => no_link_where_git_writes,
+        };
+        no_link(&git_dir)?;
         if common != git_dir {
-            holds_no_link(&common)?;
+            no_link(&common)?;
         }
         // Another repository's objects, read as this one's and so pushed
         // with its work.
-        if std::fs::symlink_metadata(common.join("objects/info/alternates")).is_ok() {
+        let alternates = common.join("objects/info/alternates");
+        if self.repos.is_some() && std::fs::symlink_metadata(alternates).is_ok() {
             return Err(Reason::Pointer);
         }
         self.vet_file(&common.join("config"))?;
@@ -2295,6 +2323,39 @@ mod tests {
             .unwrap();
         assert!(fetched.ok, "{}", fetched.stderr);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[test]
+    fn a_drivers_repo_with_a_linked_hook_or_borrowed_objects_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = upstream(&root);
+        let mut guarded = Guarded::new(None, Vetting::Enforce).quiet();
+        guarded.global = PathBuf::from("/dev/null");
+        let git = Git::Guarded(guarded);
+        // As the user's own repos often are: a hook kept with the code, and
+        // objects borrowed from another clone.
+        std::fs::write(repo.join("pre-commit"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("../../pre-commit", repo.join(".git/hooks/pre-commit")).unwrap();
+        let other = root.join("other");
+        let (from, to) = (repo.to_str().unwrap(), other.to_str().unwrap());
+        plain_git(&root, &["clone", "-q", "--shared", from, to]);
+        plain_git(
+            &other,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/octo/web.git",
+            ],
+        );
+        assert!(git.vet_tree(&repo).is_none());
+        assert!(git.vet_tree(&other).is_none());
+        let status = git.try_tree(&other, &["status", "--porcelain"]).unwrap();
+        assert!(status.ok, "{}", status.stderr);
+        // A link git would write through is refused all the same.
+        std::os::unix::fs::symlink(root.join("profile"), repo.join(".git/FETCH_HEAD")).unwrap();
+        assert_eq!(git.vet_tree(&repo).unwrap().reason, Reason::Pointer);
     }
 
     #[test]

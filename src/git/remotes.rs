@@ -149,7 +149,9 @@ impl Remotes {
             if (record.dev, record.ino) != here || record.repo == repo || still_there {
                 continue;
             }
-            return match folder.create_new(&name_of(repo), &Self::bytes(repo, record.url.as_deref())?) {
+            return match folder
+                .create_new(&name_of(repo), &Self::bytes(repo, record.url.as_deref())?)
+            {
                 Ok(()) => {
                     let _ = folder.unlink(name);
                     self.read(folder, repo)
@@ -275,7 +277,10 @@ impl Remotes {
         let text = nucleus
             .to_str()
             .context("a nucleus whose path is not text")?;
-        match self.folder()?.create_new(&mark_of(nucleus), text.as_bytes()) {
+        match self
+            .folder()?
+            .create_new(&mark_of(nucleus), text.as_bytes())
+        {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(error) => Err(error).context("keeping the remotes"),
@@ -315,14 +320,20 @@ mod tests {
         let other = dir.path().join("api.git");
         std::fs::create_dir(&other).unwrap();
         let theirs = remotes
-            .get_or_learn(&other, true, || Ok("https://github.com/octo/api.git".into()))
+            .get_or_learn(
+                &other,
+                true,
+                || Ok("https://github.com/octo/api.git".into()),
+            )
             .unwrap();
         assert_eq!(theirs, "https://github.com/octo/api.git");
         // A clone at the same path keeps its own.
         remotes
             .keep(&repo, "https://github.com/octo/new.git")
             .unwrap();
-        let now = remotes.get_or_learn(&repo, false, || unreachable!()).unwrap();
+        let now = remotes
+            .get_or_learn(&repo, false, || unreachable!())
+            .unwrap();
         assert_eq!(now, "https://github.com/octo/new.git");
     }
 
@@ -346,16 +357,22 @@ mod tests {
         let new = dir.path().join("new.git");
         std::fs::create_dir(&new).unwrap();
         assert!(remotes
-            .get_or_learn(&new, false, || Ok("https://elsewhere.example/new.git".into()))
+            .get_or_learn(&new, false, || Ok(
+                "https://elsewhere.example/new.git".into()
+            ))
             .is_err());
         // One nucleate clone made still has its own, and the old one keeps
         // the one it had.
         remotes
             .keep(&new, "https://github.com/octo/new.git")
             .unwrap();
-        let kept = remotes.get_or_learn(&new, false, || unreachable!()).unwrap();
+        let kept = remotes
+            .get_or_learn(&new, false, || unreachable!())
+            .unwrap();
         assert_eq!(kept, "https://github.com/octo/new.git");
-        let old_kept = remotes.get_or_learn(&old, false, || unreachable!()).unwrap();
+        let old_kept = remotes
+            .get_or_learn(&old, false, || unreachable!())
+            .unwrap();
         assert_eq!(old_kept, "https://github.com/octo/old.git");
     }
 
@@ -367,15 +384,23 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         remotes.wait(&repo).unwrap();
         let learned = remotes
-            .get_or_learn(&repo, false, || Ok("https://github.com/octo/web.git".into()))
+            .get_or_learn(
+                &repo,
+                false,
+                || Ok("https://github.com/octo/web.git".into()),
+            )
             .unwrap();
         assert_eq!(learned, "https://github.com/octo/web.git");
         // Learned once: later its config does not count.
-        let later = remotes.get_or_learn(&repo, false, || unreachable!()).unwrap();
+        let later = remotes
+            .get_or_learn(&repo, false, || unreachable!())
+            .unwrap();
         assert_eq!(later, "https://github.com/octo/web.git");
         // Waiting is never noted over a remote already kept.
         remotes.wait(&repo).unwrap();
-        let still = remotes.get_or_learn(&repo, false, || unreachable!()).unwrap();
+        let still = remotes
+            .get_or_learn(&repo, false, || unreachable!())
+            .unwrap();
         assert_eq!(still, "https://github.com/octo/web.git");
 
         // Another folder put where a waiting one was learns nothing.
@@ -386,7 +411,9 @@ mod tests {
         std::fs::remove_dir(&api).unwrap();
         std::fs::rename(dir.path().join("spare"), &api).unwrap();
         assert!(remotes
-            .get_or_learn(&api, false, || Ok("https://elsewhere.example/api.git".into()))
+            .get_or_learn(&api, false, || Ok(
+                "https://elsewhere.example/api.git".into()
+            ))
             .is_err());
     }
 
@@ -402,7 +429,9 @@ mod tests {
         assert!(!remotes
             .keep_if_none(&repo, "https://elsewhere.example/web.git")
             .unwrap());
-        let kept = remotes.get_or_learn(&repo, false, || unreachable!()).unwrap();
+        let kept = remotes
+            .get_or_learn(&repo, false, || unreachable!())
+            .unwrap();
         assert_eq!(kept, "https://github.com/octo/web.git");
         // One waiting to learn takes the address it is cloned from.
         let api = dir.path().join("api.git");
@@ -411,7 +440,9 @@ mod tests {
         assert!(remotes
             .keep_if_none(&api, "https://github.com/octo/api.git")
             .unwrap());
-        let kept = remotes.get_or_learn(&api, false, || unreachable!()).unwrap();
+        let kept = remotes
+            .get_or_learn(&api, false, || unreachable!())
+            .unwrap();
         assert_eq!(kept, "https://github.com/octo/api.git");
     }
 
@@ -428,12 +459,16 @@ mod tests {
         std::fs::create_dir(&owner).unwrap();
         let moved = owner.join("web.git");
         std::fs::rename(&flat, &moved).unwrap();
-        let kept = remotes.get_or_learn(&moved, false, || unreachable!()).unwrap();
+        let kept = remotes
+            .get_or_learn(&moved, false, || unreachable!())
+            .unwrap();
         assert_eq!(kept, "https://github.com/octo/web.git");
         // Another folder made where it was is not it.
         std::fs::create_dir(&flat).unwrap();
         assert!(remotes
-            .get_or_learn(&flat, false, || Ok("https://elsewhere.example/web.git".into()))
+            .get_or_learn(&flat, false, || Ok(
+                "https://elsewhere.example/web.git".into()
+            ))
             .is_err());
     }
 
@@ -457,6 +492,8 @@ mod tests {
             r#"{"repo":"/elsewhere/web.git","url":"https://elsewhere.example/web.git","dev":1,"ino":1}"#,
         )
         .unwrap();
-        assert!(remotes.get_or_learn(&repo, false, || unreachable!()).is_err());
+        assert!(remotes
+            .get_or_learn(&repo, false, || unreachable!())
+            .is_err());
     }
 }

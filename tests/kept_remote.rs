@@ -293,7 +293,10 @@ fn cloning_a_repo_again_keeps_the_address_of_one_that_has_none() {
     // Cloned again from somewhere else, it keeps the address it has.
     let (elsewhere, other_url) = elsewhere(&rig);
     git(&bare, &["config", "remote.origin.url", &other_url]);
-    let again = run(rig.nucleate().args(["clone", &other_url, "--name", "api"]), "");
+    let again = run(
+        rig.nucleate().args(["clone", &other_url, "--name", "api"]),
+        "",
+    );
     assert!(again.status.success(), "{}", stderr(&again));
     assert_eq!(stdout_json(&again)["already_present"], true);
     git(&elsewhere, &["branch", "planted"]);

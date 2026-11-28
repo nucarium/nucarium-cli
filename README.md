@@ -1519,7 +1519,9 @@ there:
   one that reads that file; only the file's path is on the command line.
 - It refuses a repo whose git folder holds a link anywhere in it but among
   its loose objects and packs, and one with `objects/info/alternates`, which
-  reads another repo's objects as its own. A fetch never writes
+  reads another repo's objects as its own. In the repos of a driver's
+  worktrees, which are your own, it refuses only a link at `FETCH_HEAD`,
+  `packed-refs`, `logs`, `refs` or `objects`. A fetch never writes
   `FETCH_HEAD`, git starts no `gc` or `maintenance` of its own after a call,
   and `git worktree prune` is done by `nucleate` itself, which removes a
   link in `worktrees/` and never what it names.
