@@ -194,13 +194,19 @@ pub fn read_plain(path: &Path, max: u64) -> std::io::Result<String> {
 
 /// All of an open file's text, or an error past `max` bytes.
 fn read_to_cap(file: fs::File, max: u64) -> std::io::Result<String> {
+    String::from_utf8(bytes_to_cap(file, max)?)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))
+}
+
+/// All of an open file's bytes, or an error past `max` bytes.
+fn bytes_to_cap(file: fs::File, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut text = String::new();
-    file.take(max + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > max {
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
         return Err(std::io::Error::other("too large"));
     }
-    Ok(text)
+    Ok(bytes)
 }
 
 /// A folder held open, so that what is done in it is done in that very
@@ -212,8 +218,14 @@ pub struct Dir(OwnedFd);
 /// What a look at one entry of a [`Dir`] found, without following a link.
 pub struct Entry {
     pub regular: bool,
+    /// A folder, not a link to one.
+    pub dir: bool,
     pub looked: Looked,
     pub modified: Option<std::time::SystemTime>,
+    /// The part of a second past `modified`.
+    pub modified_ns: u32,
+    /// The permission bits.
+    pub mode: u32,
 }
 
 fn c_string(bytes: &[u8]) -> std::io::Result<CString> {
@@ -303,17 +315,21 @@ impl Dir {
         let modified = u64::try_from(stat.st_mtime)
             .ok()
             .map(|secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let kind = stat.st_mode & libc::S_IFMT;
         // `st_dev` and `st_ino` are not the same type on every platform; as
         // the standard library gives them, they are both `u64`.
         #[allow(clippy::unnecessary_cast)]
         Ok(Entry {
-            regular: stat.st_mode & libc::S_IFMT == libc::S_IFREG,
+            regular: kind == libc::S_IFREG,
+            dir: kind == libc::S_IFDIR,
             looked: Looked {
                 dev: stat.st_dev as u64,
                 ino: stat.st_ino as u64,
                 len: u64::try_from(stat.st_size).unwrap_or(u64::MAX),
             },
             modified,
+            modified_ns: u32::try_from(stat.st_mtime_nsec).unwrap_or(0),
+            mode: u32::from(stat.st_mode) & 0o7777,
         })
     }
 
@@ -342,6 +358,19 @@ impl Dir {
     /// a link, a pipe or a device is refused and never opened, then opened
     /// only if it is still that file. An error past `max` bytes.
     pub fn read_plain(&self, name: &str, max: u64) -> std::io::Result<String> {
+        let (file, _) = self.open_plain(name, max)?;
+        read_to_cap(file, max)
+    }
+
+    /// As [`Dir::read_plain`], for a file that need not be text.
+    pub fn read_bytes(&self, name: &str, max: u64) -> std::io::Result<Vec<u8>> {
+        let (file, _) = self.open_plain(name, max)?;
+        bytes_to_cap(file, max)
+    }
+
+    /// A regular file in this folder opened for reading, as
+    /// [`Dir::read_plain`] opens one, and what the look at it found.
+    pub fn open_plain(&self, name: &str, max: u64) -> std::io::Result<(fs::File, Entry)> {
         let entry = self.look(name)?;
         if !entry.regular {
             return Err(std::io::Error::other("not a plain file"));
@@ -349,7 +378,55 @@ impl Dir {
         if entry.looked.len > max {
             return Err(std::io::Error::other("too large"));
         }
-        read_to_cap(self.open_looked(name, &entry.looked)?, max)
+        Ok((self.open_looked(name, &entry.looked)?, entry))
+    }
+
+    /// Make a folder in this one. One already there under that name, a
+    /// link included, is an error and is left as it is.
+    pub fn make_dir(&self, name: &str, mode: u32) -> std::io::Result<()> {
+        let c = c_string(name.as_bytes())?;
+        // SAFETY: a descriptor this folder owns, and a valid C string.
+        checked(unsafe { libc::mkdirat(self.0.as_raw_fd(), c.as_ptr(), mode as libc::mode_t) })
+            .map(|_| ())
+    }
+
+    /// The folder `name` in this one, made first if there is none. Never
+    /// through a link.
+    pub fn at_or_make(&self, name: &str, mode: u32) -> std::io::Result<Dir> {
+        match self.at(name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match self.make_dir(name, mode) {
+                    Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                        return Err(error)
+                    }
+                    _ => {}
+                }
+                self.at(name)
+            }
+            held => held,
+        }
+    }
+
+    /// Remove an empty folder in this one. A link is not followed, and
+    /// is not removed.
+    pub fn remove_dir(&self, name: &str) -> std::io::Result<()> {
+        let c = c_string(name.as_bytes())?;
+        // SAFETY: a descriptor this folder owns, and a valid C string.
+        checked(unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) })
+            .map(|_| ())
+    }
+
+    /// What this folder itself is: its device and inode, for telling it
+    /// from another reached by another way.
+    pub fn identity(&self) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        // A second descriptor of the folder, as a `File`, only to ask it.
+        // SAFETY: `fcntl` duplicates a descriptor this folder owns.
+        let fd = checked(unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
+        // SAFETY: `fcntl` just returned this descriptor, and nothing else owns it.
+        let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
     }
 
     /// Make a new file of the daemon's own, mode 600, holding `bytes`. An
@@ -357,10 +434,33 @@ impl Dir {
     /// an error. Not synced to disk: for a copy whose loss in a crash costs
     /// nothing.
     pub fn create_new(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        self.write_new(name, bytes, false, 0o600)
+        self.write_new(name, bytes, false, 0o600, false)
     }
 
-    fn write_new(&self, name: &str, bytes: &[u8], sync: bool, mode: u32) -> std::io::Result<()> {
+    /// Make a new file holding `bytes` with exactly the permission bits
+    /// `mode`, whatever the umask. An entry already under that name, of any
+    /// kind, is left as it is and is an error. Not synced to disk.
+    pub fn create_new_with_mode(&self, name: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+        self.write_new(name, bytes, false, mode, true)
+    }
+
+    /// Make a link `name` in this folder that says `target`. An entry
+    /// already under that name is left as it is and is an error.
+    pub fn symlink(&self, target: &Path, name: &str) -> std::io::Result<()> {
+        let (to, at) = (c_string(target.as_os_str().as_bytes())?, c_string(name.as_bytes())?);
+        // SAFETY: a descriptor this folder owns, and two valid C strings.
+        checked(unsafe { libc::symlinkat(to.as_ptr(), self.0.as_raw_fd(), at.as_ptr()) })
+            .map(|_| ())
+    }
+
+    fn write_new(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        sync: bool,
+        mode: u32,
+        exact: bool,
+    ) -> std::io::Result<()> {
         let c = c_string(name.as_bytes())?;
         // SAFETY: a descriptor this folder owns, and a valid C string.
         let fd = checked(unsafe {
@@ -378,9 +478,17 @@ impl Dir {
         })?;
         // SAFETY: `openat` just made this file, and nothing else owns it.
         let mut file = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        let written = file
-            .write_all(bytes)
-            .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+        let written = (|| {
+            if exact {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            file.write_all(bytes)?;
+            if sync {
+                file.sync_all()?;
+            }
+            Ok(())
+        })();
         if written.is_err() {
             let _ = self.unlink(name);
         }
@@ -394,19 +502,24 @@ impl Dir {
     /// Synced to disk before the rename, so a crash leaves the old entry or
     /// the whole new one.
     pub fn replace(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        self.replace_as(name, bytes, 0o600)
+        self.replace_as(name, bytes, 0o600, false)
+    }
+
+    /// As [`Dir::replace`], with exactly the permission bits `mode`.
+    pub fn replace_with_mode(&self, name: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+        self.replace_as(name, bytes, mode, true)
     }
 
     /// As [`Dir::replace`], with a file others may read, as an ordinary
     /// write would leave it: for one a session's agent is meant to read,
     /// whoever it runs as.
     pub fn replace_shared(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        self.replace_as(name, bytes, 0o666)
+        self.replace_as(name, bytes, 0o666, false)
     }
 
-    fn replace_as(&self, name: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    fn replace_as(&self, name: &str, bytes: &[u8], mode: u32, exact: bool) -> std::io::Result<()> {
         let tmp = temporary_name(name);
-        self.write_new(&tmp, bytes, true, mode)?;
+        self.write_new(&tmp, bytes, true, mode, exact)?;
         let (from, to) = (c_string(tmp.as_bytes())?, c_string(name.as_bytes())?);
         // SAFETY: the descriptor this folder owns, twice, and two valid C
         // strings.

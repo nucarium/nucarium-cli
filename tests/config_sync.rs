@@ -993,6 +993,36 @@ fn a_config_folder_reached_through_a_link_is_not_written() {
     assert!(!fixture.config_dir.join("CLAUDE.md").exists());
 }
 
+#[test]
+fn a_link_left_where_a_write_would_put_its_temporary_file_is_never_written_through() {
+    let fixture = Fixture::applied("");
+    // Another environment's settings, which this one's agent can name.
+    let victim = fixture.rig.home.dir.join(".claude-client-b/settings.json");
+    put(victim.parent().unwrap(), "settings.json", "{\"theirs\":true}");
+    // Links under every name a write of the instructions could think of
+    // using beside them, this process's id among them.
+    let pid = std::process::id();
+    for name in [
+        format!(".CLAUDE.md.nucleated-{pid}.tmp"),
+        format!(".CLAUDE.md.{pid}.tmp"),
+        format!(".CLAUDE.md.{pid}.0.tmp"),
+    ] {
+        std::os::unix::fs::symlink(&victim, fixture.config_dir.join(name)).unwrap();
+    }
+    put(&fixture.repo, "CLAUDE.md", "# Newer instructions\n");
+    commit(&fixture.repo, "second");
+    fixture.pass(30);
+    assert_eq!(fixture.stands(), (Some(State::Ok), None));
+    assert_eq!(
+        read(&fixture.config_dir.join("CLAUDE.md")),
+        "# Newer instructions\n"
+    );
+    assert_eq!(read(&victim), "{\"theirs\":true}");
+    assert!(fs::symlink_metadata(fixture.config_dir.join("CLAUDE.md"))
+        .unwrap()
+        .is_file());
+}
+
 // ---------------------------------------------------------------------------
 // The privacy gate. If this fails, content can leave the box. Do not release.
 // ---------------------------------------------------------------------------

@@ -64,12 +64,15 @@ Claude Code fetches them itself.
 
 A commit is refused whole (`unsafe_entry`) if a symbolic link or a submodule
 sits on a synced path. A config folder is not written (`unsafe_destination`)
-if a synced path in it passes through a symbolic link, or if a folder stands
-where a file should. Limits: 2,000 files, 1 MB a file, 20 MB in all
+if a synced path in it passes through a symbolic link, or if anything but a
+plain file stands where a file should. Limits: 2,000 files, 1 MB a file, 20 MB in all
 (`too_large`).
 
-Files are written whole (beside their place, then moved in), mode 644, or
-755 where the repository marks a file executable. A file an earlier sync
+Files are written whole (as a new file beside their place, then moved in),
+mode 644, or 755 where the repository marks a file executable. Every file in
+the config folder is read, written and removed through the folders above it
+held open, so a link put in place of a folder or a file while a sync runs is
+never followed, and a pipe is never opened. A file an earlier sync
 wrote that the commit no longer has is removed. A file the sync did not
 write is never removed.
 
