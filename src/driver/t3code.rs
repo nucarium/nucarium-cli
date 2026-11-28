@@ -88,7 +88,13 @@ impl Driver for T3Code {
         now: SystemTime,
     ) -> Result<Look, Condition> {
         let deadline = Instant::now() + BUDGET;
-        let origin = origin(environment)?;
+        let (origin, named) = origin(environment)?;
+        // An address read from the runtime file, which whatever runs as
+        // this user can write, is asked with the token only when the server
+        // listening there is this user's own.
+        if !named && !listener_is_ours(&origin) {
+            return Err(Condition::Unsupported);
+        }
         // Without the owner's token the second request cannot be made, so
         // the first is not made either.
         let token = token(environment)?;
@@ -127,11 +133,14 @@ impl Driver for T3Code {
 /// The server's address: the config's, else the one the running server wrote
 /// to `<T3 home>/userdata/server-runtime.json`, which T3 Code's own CLI reads
 /// to find it (apps/server/src/serverRuntimeState.ts, config.ts). Only an
-/// address on this machine is ever used.
-fn origin(environment: &Environment) -> Result<String, Condition> {
+/// address on this machine is ever used. True beside it when the config
+/// named it.
+fn origin(environment: &Environment) -> Result<(String, bool), Condition> {
     let settings = environment.driver.as_ref().ok_or(Condition::Absent)?;
     if let Some(url) = &settings.url {
-        return loopback_origin(url).ok_or(Condition::Unsupported);
+        return loopback_origin(url)
+            .map(|origin| (origin, true))
+            .ok_or(Condition::Unsupported);
     }
     let home = match &settings.home {
         Some(home) => home.clone(),
@@ -151,7 +160,75 @@ fn origin(environment: &Environment) -> Result<String, Condition> {
         .origin
         .as_deref()
         .and_then(loopback_origin)
+        .map(|origin| (origin, false))
         .ok_or(Condition::Unsupported)
+}
+
+/// The port of an address [`loopback_origin`] made: the one after the host,
+/// or 80.
+fn port_of(origin: &str) -> Option<u16> {
+    let rest = origin.strip_prefix("http://")?;
+    let after_host = match rest.strip_prefix('[') {
+        Some(bracketed) => bracketed.split_once(']')?.1,
+        None => rest.split_once(':').map_or("", |(_, port)| port),
+    };
+    match after_host.trim_start_matches(':') {
+        "" => Some(80),
+        port => port.parse().ok(),
+    }
+}
+
+/// The owners of the sockets listening on `port`, on the loopback or on
+/// every address, in one of the kernel's `/proc/net/tcp` or `tcp6` tables.
+fn listeners(table: &str, port: u16) -> Vec<u32> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (address, local_port) = fields.get(1)?.split_once(':')?;
+            let listening = *fields.get(3)? == "0A";
+            let reaches = matches!(
+                address,
+                // 0.0.0.0, 127.x.x.x (kept low byte first), ::, ::1 and ::ffff:127.x.x.x
+                "00000000"
+                    | "00000000000000000000000000000000"
+                    | "00000000000000000000000001000000"
+            ) || (address.len() == 8 && address.ends_with("7F"))
+                || (address.len() == 32
+                    && address.starts_with("0000000000000000FFFF0000")
+                    && address.ends_with("7F"));
+            let ours = u16::from_str_radix(local_port, 16).ok() == Some(port);
+            (listening && reaches && ours)
+                .then(|| fields.get(7)?.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// Whether whatever listens at a loopback address is this user's own: on
+/// Linux, something listens on its port and every socket that does belongs
+/// to this user. Another user's server there, one that listens for someone
+/// else, is never handed the token. Where the kernel has no such tables to
+/// read, there is no one else's to tell apart, and it is taken as found.
+fn listener_is_ours(origin: &str) -> bool {
+    let Some(port) = port_of(origin) else {
+        return false;
+    };
+    let tables: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|table| paths::read_plain(std::path::Path::new(table), 16 * 1024 * 1024).ok())
+        .collect();
+    if tables.is_empty() {
+        return !cfg!(target_os = "linux");
+    }
+    // SAFETY: `geteuid` cannot fail and touches no memory.
+    let me = unsafe { libc::geteuid() };
+    let owners: Vec<u32> = tables
+        .iter()
+        .flat_map(|table| listeners(table, port))
+        .collect();
+    !owners.is_empty() && owners.iter().all(|owner| *owner == me)
 }
 
 /// The bearer token the owner issued with `t3 auth session issue --scope
@@ -814,6 +891,38 @@ fn instant(text: &str) -> Option<SystemTime> {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn the_token_goes_only_to_a_port_this_user_listens_on() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 0100007F:0EBD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1\n\
+            1: 00000000:0EBE 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 2\n\
+            2: 0100007F:0EBF 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1002        0 3\n\
+            3: 1401A8C0:0EC0 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1003        0 4\n";
+        assert_eq!(listeners(table, 3773), [1000]);
+        assert_eq!(listeners(table, 3774), [1001]);
+        // A connection, not a listener; and a listener on another address.
+        assert!(listeners(table, 3775).is_empty());
+        assert!(listeners(table, 3776).is_empty());
+        let six = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 00000000000000000000000001000000:0EBD 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1\n\
+            1: 0000000000000000FFFF00000100007F:0EBE 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 2\n";
+        assert_eq!(listeners(six, 3773), [1000]);
+        assert_eq!(listeners(six, 3774), [1001]);
+        assert_eq!(port_of("http://127.0.0.1:3773"), Some(3773));
+        assert_eq!(port_of("http://[::1]:3773"), Some(3773));
+        assert_eq!(port_of("http://localhost"), Some(80));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_port_this_user_listens_on_is_found_and_one_nobody_does_is_not() {
+        let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listening.local_addr().unwrap().port();
+        assert!(listener_is_ours(&format!("http://127.0.0.1:{port}")));
+        drop(listening);
+        assert!(!listener_is_ours(&format!("http://127.0.0.1:{port}")));
+    }
 
     fn seen(shell: Value) -> Vec<Observed> {
         let snapshot: Snapshot = whole(&mut shell.to_string().as_bytes()).expect("a shell");

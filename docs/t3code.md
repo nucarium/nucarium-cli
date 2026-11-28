@@ -87,7 +87,10 @@ to `~/.t3`). An address that is not `127.0.0.1`, `localhost` or `[::1]` is
 never asked: `driver_url` is refused when the config loads, and a runtime
 file that names another address reads as `unsupported`. For a server whose
 runtime file names a network address, set
-`driver_url = "http://127.0.0.1:<port>"`.
+`driver_url = "http://127.0.0.1:<port>"`. On Linux, an address from the
+runtime file is sent the token only when every socket listening on its port
+is this user's; otherwise it reads as `unsupported`. `driver_url` is always
+taken as it is.
 
 Never used: `/mcp`, the WebSocket, the `t3` program, the thread, transcript
 and history routes, the database file, any request that is not a GET. A test
@@ -224,7 +227,7 @@ changes one word, shown by `nucleated status` and logged once per change:
 | `timeout` | No whole answer inside four seconds |
 | `no_token` | The token file is missing, empty, or readable by others |
 | `rejected` | T3 Code answered 401 or 403: the token expired, was revoked, or lacks `orchestration:read` |
-| `unsupported` | The server does not say it speaks orchestration protocol 2, its runtime file is of another version, or the file names an address that is not this machine |
+| `unsupported` | The server does not say it speaks orchestration protocol 2, its runtime file is of another version, or the file names an address that is not this machine or a port another user listens on |
 | `bad_reply` | The answer was not the shell: an error, a page, a cut-off body |
 
 After failures the daemon asks less often, up to once a minute, and goes back
