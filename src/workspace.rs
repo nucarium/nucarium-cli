@@ -51,6 +51,9 @@ const MAX_SEED: u64 = 64 * 1024 * 1024;
 const MAX_POINTER: u64 = 4096;
 /// Beside a checkout's worktree in [`Staging`], the branch git made for it.
 const MADE_BRANCH: &str = ".branch";
+/// Why git's record of a checked-out worktree is locked while the worktree
+/// moves into its session.
+const MOVING: &str = "moving into its session\n";
 /// The most of the checkouts folder one sweep looks at.
 const MAX_CHECKOUTS: usize = 1024;
 /// The most of a repo's records of worktrees one sweep looks at.
@@ -128,6 +131,15 @@ impl Drop for Staging {
             let _ = self.above.remove_dir(&self.name);
         }
     }
+}
+
+/// Git's records of worktrees in a stale checkout folder, in one repo: the
+/// ones to drop once the folder is gone, and whether one is kept because its
+/// worktree had moved into a session.
+struct Staged {
+    records: paths::Dir,
+    gone: Vec<String>,
+    moved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -646,10 +658,11 @@ impl Workspace {
 
     /// Remove what checkouts stopped before their worktree moved into a
     /// session left in the checkouts folder: a folder there that no running
-    /// checkout holds locked. Git's records of worktrees in it are unlocked,
-    /// the folder goes, all of it, never through a link, each repo with such
-    /// a record is pruned, and the branch git made is deleted. No lock is
-    /// waited for: a folder someone else holds is left for a later sweep.
+    /// checkout holds locked. The folder goes, all of it, never through a
+    /// link, then git's records of the worktrees that were in it, and the
+    /// branch git made. A record whose worktree had moved into its session
+    /// is kept, and so is that branch. No lock is waited for: a folder
+    /// someone else holds is left for a later sweep.
     fn sweep_checkouts(&self) {
         let Ok(above) = self.checkouts(false) else {
             return;
@@ -676,44 +689,43 @@ impl Workspace {
                 self.checkouts_dir.join(&name),
                 Self::resolved(&self.checkouts_dir).join(&name),
             ];
-            let held: Vec<&Available> = repos
+            let held: Vec<(&Available, Staged)> = repos
                 .iter()
-                .filter(|item| self.unlock_records_in(&item.bare, &staged))
+                .filter_map(|item| Some((item, self.records_in(&item.bare, &staged, &dir)?)))
                 .collect();
             if above.remove_all(&name).is_err() {
                 continue;
             }
-            for item in &held {
-                if self.holds_only_its_own(&item.bare) {
-                    let _ = self.git.try_bare(&item.bare, &["worktree", "prune"]);
+            for (_, found) in &held {
+                for id in &found.gone {
+                    let _ = found.records.remove_all(id);
                 }
             }
             // A checkout is of one repo. Records that say otherwise were
             // written by something else, and no branch is deleted for them.
-            if let (Some(branch), [item]) = (&branch, held.as_slice()) {
-                let _ = self
-                    .git
-                    .try_bare(&item.bare, &["branch", "-D", "--", branch]);
+            if let (Some(branch), [(item, found)]) = (&branch, held.as_slice()) {
+                if !found.moved {
+                    let _ = self
+                        .git
+                        .try_bare(&item.bare, &["branch", "-D", "--", branch]);
+                }
             }
         }
     }
 
-    /// Unlock git's records, in the bare repo `bare`, of worktrees in one
-    /// of the folders `staged`, so that a prune drops them once the folder
-    /// is gone: git locks a record while it makes the worktree. Each record
-    /// is reached from `.repos` held open, never through a link. True when
-    /// there was one.
-    fn unlock_records_in(&self, bare: &Path, staged: &[PathBuf]) -> bool {
-        let Ok(repos) = self.repos_dir.canonicalize() else {
-            return false;
-        };
-        let Ok(records) = bare
+    /// Git's records, in the bare repo `bare`, of worktrees in one of the
+    /// folders `staged`, the stale checkout folder `dir` held open. Each
+    /// record is reached from `.repos` held open, never through a link.
+    /// Nothing when there is none.
+    fn records_in(&self, bare: &Path, staged: &[PathBuf], dir: &paths::Dir) -> Option<Staged> {
+        let repos = self.repos_dir.canonicalize().ok()?;
+        let records = bare
             .canonicalize()
             .and_then(|bare| paths::Dir::beneath(&repos, &bare.join("worktrees")))
-        else {
-            return false;
-        };
-        let mut found = false;
+            .ok()?;
+        let mut gone = Vec::new();
+        let mut moved = false;
+        let mut any = false;
         for id in records.names(MAX_RECORDS) {
             let Ok(record) = records.at(&id) else {
                 continue;
@@ -722,12 +734,34 @@ impl Workspace {
                 continue;
             };
             let named = Path::new(gitdir.trim_end_matches(['\n', '\r']));
-            if staged.iter().any(|folder| named.starts_with(folder)) {
-                found = true;
-                let _ = record.unlink("locked");
+            let Some(inside) = staged
+                .iter()
+                .find_map(|folder| named.strip_prefix(folder).ok())
+            else {
+                continue;
+            };
+            any = true;
+            // Stopped after the worktree moved into its session, and before
+            // git's record was told where: the record is the worktree's.
+            let here = inside
+                .components()
+                .next()
+                .and_then(|part| part.as_os_str().to_str())
+                .is_some_and(|worktree| dir.look(worktree).is_ok());
+            let moving = record
+                .read_plain("locked", MAX_POINTER)
+                .is_ok_and(|why| why == MOVING);
+            if moving && !here {
+                moved = true;
+            } else {
+                gone.push(id);
             }
         }
-        found
+        any.then_some(Staged {
+            records,
+            gone,
+            moved,
+        })
     }
 
     /// Remember GitHub's answers in `file`, so that counting unsaved work on
@@ -2240,7 +2274,7 @@ impl Workspace {
             // open, never through a link. Locked while the worktree moves,
             // so that a prune meanwhile leaves it.
             let record = paths::Dir::beneath(&self.repos_dir.canonicalize()?, &admin)?;
-            record.replace_shared("locked", b"moving into its session\n")?;
+            record.replace_shared("locked", MOVING.as_bytes())?;
             let moved = (|| -> Result<()> {
                 staging
                     .dir
@@ -2734,6 +2768,130 @@ mod tests {
         assert!(!branches.contains("workspace/helper"));
         assert!(!branches.contains("workspace/third"));
         assert!(branches.contains("workspace/other"));
+    }
+
+    /// Run git as the tests here do, and expect it to succeed.
+    fn git_ok(args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// A bare clone `demo.git` in the nucleus at `root`, of a repo with one
+    /// commit on main, and the `--git-dir` argument for it.
+    fn demo_repo(root: &Path) -> (PathBuf, String) {
+        let upstream = root.join("upstream");
+        git_ok(&["init", "-q", "-b", "main", upstream.to_str().unwrap()]);
+        fs::write(upstream.join("README.md"), "demo\n").unwrap();
+        let tree = format!("--git-dir={}", upstream.join(".git").display());
+        let work = format!("--work-tree={}", upstream.display());
+        git_ok(&[&tree, &work, "add", "README.md"]);
+        git_ok(&[&tree, &work, "commit", "-q", "-m", "first"]);
+        let bare = root.join(".repos").join("demo.git");
+        git_ok(&[
+            "clone",
+            "-q",
+            "--bare",
+            upstream.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ]);
+        let in_bare = format!("--git-dir={}", bare.display());
+        // A local path is no remote Nucarium allows.
+        git_ok(&[&in_bare, "remote", "remove", "origin"]);
+        (bare, in_bare)
+    }
+
+    #[test]
+    fn a_checkout_stopped_part_way_is_swept_beside_worktrees_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, _) = nucleus(&root);
+        let (_, in_bare) = demo_repo(&root);
+        // A worktree of the repo made by something else, outside the
+        // nucleus's sessions: no prune runs in this repo.
+        let elsewhere = root.join("driver").join("demo");
+        git_ok(&[
+            &in_bare,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "driver/one",
+            elsewhere.to_str().unwrap(),
+            "main",
+        ]);
+        let dead = root.join(CHECKOUTS).join(".checkout.dead");
+        fs::create_dir_all(&dead).unwrap();
+        let left = dead.join("helper-demo");
+        git_ok(&[
+            &in_bare,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "workspace/helper",
+            left.to_str().unwrap(),
+            "main",
+        ]);
+        fs::write(dead.join(MADE_BRANCH), "workspace/helper\n").unwrap();
+
+        workspace.prune_worktrees().unwrap();
+
+        assert!(!dead.exists());
+        let listed = git_ok(&[&in_bare, "worktree", "list", "--porcelain"]);
+        assert!(!listed.contains(left.to_str().unwrap()), "{listed}");
+        assert!(listed.contains(elsewhere.to_str().unwrap()), "{listed}");
+        let branches = git_ok(&[&in_bare, "branch", "--list"]);
+        assert!(!branches.contains("workspace/helper"), "{branches}");
+        assert!(branches.contains("driver/one"), "{branches}");
+    }
+
+    #[test]
+    fn a_checkout_stopped_after_its_worktree_moved_keeps_the_worktree_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, session) = nucleus(&root);
+        let (bare, in_bare) = demo_repo(&root);
+        // Stopped after the move, before git's record was told where the
+        // worktree went.
+        let dead = root.join(CHECKOUTS).join(".checkout.dead");
+        fs::create_dir_all(&dead).unwrap();
+        let staged = dead.join("helper-demo");
+        git_ok(&[
+            &in_bare,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "workspace/helper",
+            staged.to_str().unwrap(),
+            "main",
+        ]);
+        fs::write(dead.join(MADE_BRANCH), "workspace/helper\n").unwrap();
+        let record = bare.join("worktrees").join("helper-demo");
+        fs::write(record.join("locked"), super::MOVING).unwrap();
+        let moved = session.join(".subworktrees").join("helper-demo");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&staged, &moved).unwrap();
+
+        workspace.prune_worktrees().unwrap();
+
+        assert!(!dead.exists());
+        assert!(record.join("HEAD").is_file());
+        let branches = git_ok(&[&in_bare, "branch", "--list"]);
+        assert!(branches.contains("workspace/helper"), "{branches}");
+        let on = git_ok(&["-C", moved.to_str().unwrap(), "branch", "--show-current"]);
+        assert_eq!(on.trim(), "workspace/helper");
     }
 
     #[test]
