@@ -1531,8 +1531,9 @@ there:
   below, and never a repo's. Git is given the kept address as a remote named
   for that one fetch or push, so no remote in a repo's config named as the
   address is read in its place. Just before each fetch or push, git is asked
-  where the kept address leads from the repo; if that is not where it leads
-  with the global config alone, nothing is fetched or pushed. A push is given
+  where the kept address leads from the repo; if that is not where the
+  `url.*.insteadOf` of the global config below leads it for that repo,
+  nothing is fetched or pushed. A push is given
   the kept address as its push address too, so `pushInsteadOf` does not
   change where it goes. Where a `github_token_file` is
   set, the helper for `https://github.com` is replaced on the command line by

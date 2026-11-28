@@ -330,7 +330,7 @@ pub const TIMED_OUT: &str = "timed out";
 /// `git config --null --list` prints it: each [`PINNED`] key with the last
 /// value the config gives it, or its default, then every credential helper
 /// the config names, in its order.
-fn pinned_settings(listed: &str) -> Vec<OsString> {
+fn pinned_settings(listed: &str) -> Pins {
     let entries: Vec<(String, Option<&str>)> = listed
         .split('\0')
         .filter(|entry| !entry.is_empty())
@@ -358,7 +358,25 @@ fn pinned_settings(listed: &str) -> Vec<OsString> {
             settings.push(format!("{key}={value}").into());
         }
     }
-    settings
+    let mut rewrites: Vec<(String, Vec<String>)> = Vec::new();
+    for (key, value) in &entries {
+        let lower = key.to_ascii_lowercase();
+        let (Some(value), true, true) = (
+            value,
+            lower.starts_with("url."),
+            lower.ends_with(".insteadof"),
+        ) else {
+            continue;
+        };
+        let Some(base) = key.get("url.".len()..key.len() - ".insteadof".len()) else {
+            continue;
+        };
+        match rewrites.iter_mut().find(|(known, _)| known == base) {
+            Some((_, prefixes)) => prefixes.push(value.to_string()),
+            None => rewrites.push((base.to_string(), vec![value.to_string()])),
+        }
+    }
+    Pins { settings, rewrites }
 }
 
 /// True for a variable of the environment that names a proxy, or the
@@ -912,7 +930,40 @@ pub struct Guarded {
 }
 
 /// The pins read so far, by the git folder they were read for.
-type PinsKnown = std::collections::BTreeMap<Option<PathBuf>, std::sync::Arc<Vec<OsString>>>;
+type PinsKnown = std::collections::BTreeMap<Option<PathBuf>, std::sync::Arc<Pins>>;
+
+/// What the user's own global config gives the calls in one repository
+/// ([`Guarded::pins`]).
+#[derive(Debug, Default)]
+struct Pins {
+    /// The settings given on the command line.
+    settings: Vec<OsString>,
+    /// Its address rewrites, `url.<base>.insteadOf`, as git takes them: each
+    /// base, in the order it first comes, with what it takes the place of.
+    rewrites: Vec<(String, Vec<String>)>,
+}
+
+impl Pins {
+    /// `url` as git rewrites it by [`Pins::rewrites`]: the longest prefix
+    /// any of them takes the place of, the first of those as long, gives
+    /// way to its base.
+    fn rewrite(&self, url: &str) -> String {
+        let mut longest: Option<(&str, &str)> = None;
+        for (base, prefixes) in &self.rewrites {
+            for prefix in prefixes {
+                if url.starts_with(prefix.as_str())
+                    && longest.is_none_or(|(_, best)| best.len() < prefix.len())
+                {
+                    longest = Some((base, prefix));
+                }
+            }
+        }
+        match longest {
+            Some((base, prefix)) => format!("{base}{}", &url[prefix.len()..]),
+            None => url.to_string(),
+        }
+    }
+}
 
 /// The most git folders whose pins are remembered at once.
 const MAX_PINS_KNOWN: usize = 1024;
@@ -1166,7 +1217,7 @@ impl Guarded {
     /// the one the call runs in. Only the global config is read; the
     /// repository's own is not, and what an include its state decides
     /// brings in is left out ([`UserConfig::pinned_from`]).
-    fn pins(&self, pinned: Option<&Pinned>) -> std::sync::Arc<Vec<OsString>> {
+    fn pins(&self, pinned: Option<&Pinned>) -> std::sync::Arc<Pins> {
         let key = pinned.map(|pinned| pinned.git_dir.clone());
         let mut known = self
             .pins
@@ -1603,7 +1654,7 @@ impl Guarded {
             // runs in the call, and is stopped with it.
             command.args(IN_THE_CALL);
         }
-        command.args(self.pins(pinned).iter());
+        command.args(self.pins(pinned).settings.iter());
         if let Some(github) = &self.github {
             command.args(github.args());
         }
@@ -1628,12 +1679,14 @@ impl Guarded {
         }
     }
 
-    /// Fail unless git takes `url`, from the repository at `dir`, where it
-    /// takes it with the user's own config alone, from no repository: a
-    /// `url.*.insteadOf` rewrites an address. It is asked as every transfer
-    /// gives it, as a remote named for the call alone ([`Remote::named`]).
-    /// A push is given the address as its push address as well, which
-    /// `pushInsteadOf` does not rewrite.
+    /// Fail unless git takes `url`, from the repository at `dir`, where the
+    /// user's own global config takes it for that repository: a
+    /// `url.*.insteadOf` rewrites an address, and only the user's are
+    /// followed, those an include its state decides brings in left out
+    /// ([`Guarded::pins`]). It is asked as every transfer gives it, as a
+    /// remote named for the call alone ([`Remote::named`]). A push is given
+    /// the address as its push address as well, which `pushInsteadOf` does
+    /// not rewrite.
     fn leads_to(&self, dir: &Path, bare: bool, pinned: &Pinned, url: &str) -> Result<()> {
         let named = Remote::At(url.to_string()).named()?;
         let args = named.args(&["ls-remote", "--get-url", REMOTE]);
@@ -1641,13 +1694,7 @@ impl Guarded {
         Self::locate(&mut here, dir, bare, pinned);
         here.args(&args);
         let here = self.collect(&mut here)?;
-        if here.ok && here.stdout == url {
-            return Ok(());
-        }
-        let mut anywhere = self.based(None);
-        anywhere.current_dir("/").args(&args);
-        let anywhere = self.collect(&mut anywhere)?;
-        if !(here.ok && anywhere.ok && here.stdout == anywhere.stdout) {
+        if !(here.ok && here.stdout == self.pins(Some(pinned)).rewrite(url)) {
             bail!(
                 "{}'s git config changes where its remote is",
                 short_name(dir)
@@ -3089,6 +3136,95 @@ mod tests {
     }
 
     #[test]
+    fn a_users_rewrite_of_an_address_scoped_to_the_nucleus_is_followed() {
+        use crate::repos::transfer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let url = serves(&upstream(&root.join("served")));
+        let prefix = url.trim_end_matches("octo/web.git");
+        let rewrite = root.join("rewrite");
+        std::fs::write(
+            &rewrite,
+            format!("[url \"{prefix}\"]\n\tinsteadOf = https://git.example/\n"),
+        )
+        .unwrap();
+        let global = root.join("gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[includeIf \"gitdir:{}/.repos/\"]\n\tpath = {}\n",
+                root.display(),
+                rewrite.display()
+            ),
+        )
+        .unwrap();
+        let (bare, git) = kept_at(&root, &url, "https://git.example/octo/web.git", &global);
+        let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
+        assert!(fetched.ok, "{}", fetched.stderr);
+
+        // One a branch brings in is not.
+        std::fs::write(
+            &global,
+            format!(
+                "[includeIf \"onbranch:main\"]\n\tpath = {}\n",
+                rewrite.display()
+            ),
+        )
+        .unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let root = other.path().canonicalize().unwrap();
+        let (bare, git) = kept_at(&root, &url, "https://git.example/octo/web.git", &global);
+        plain_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
+        assert!(!fetched.ok);
+        assert!(
+            fetched.stderr.contains("changes where its remote is"),
+            "{}",
+            fetched.stderr
+        );
+    }
+
+    #[test]
+    fn an_address_is_rewritten_as_git_rewrites_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("gitconfig");
+        std::fs::write(
+            &global,
+            "[url \"https://a.example/\"]\n\tinsteadOf = https://g\n\
+             [url \"https://b.example/\"]\n\tinsteadOf = https://git.ex/\n\
+             [url \"https://a.example/\"]\n\tinsteadOf = https://git.ex/\n\
+             [url \"https://c.example/\"]\n\tinsteadOf = git@git.ex:\n",
+        )
+        .unwrap();
+        let listed = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["config", "--null", "--list", "--file"])
+            .arg(&global)
+            .output()
+            .unwrap();
+        let pins = super::pinned_settings(&String::from_utf8_lossy(&listed.stdout));
+        for url in [
+            "https://git.ex/octo/web.git",
+            "https://gone.example/x.git",
+            "git@git.ex:octo/web.git",
+            "ssh://git.ex/web.git",
+        ] {
+            let said = std::process::Command::new("git")
+                .current_dir("/")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .args(["ls-remote", "--get-url", url])
+                .output()
+                .unwrap();
+            assert_eq!(
+                pins.rewrite(url),
+                String::from_utf8_lossy(&said.stdout).trim(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
     fn a_push_goes_to_the_kept_address_whatever_rewrites_a_push() {
         use crate::repos::transfer;
         use std::sync::atomic::Ordering::SeqCst;
@@ -3480,6 +3616,7 @@ mod tests {
         let listed = "core.sshcommand\nssh -i key\0gpg.program\n/opt/gpg\0\
                       credential.helper\n\0credential.https://github.com.helper\n!gh\0";
         let settings: Vec<String> = super::pinned_settings(listed)
+            .settings
             .into_iter()
             .map(|setting| setting.to_string_lossy().into_owned())
             .filter(|setting| setting != "-c")
