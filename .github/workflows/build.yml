@@ -1,7 +1,8 @@
 name: Build
 
 # fmt, clippy and the whole test suite, the privacy gate in tests/privacy.rs
-# and the setup gate in tests/setup.rs among them, on Linux and on macOS.
+# and the setup gate in tests/setup.rs among them, on Linux and on macOS,
+# with every dependency held to Cargo.lock; and the rules for the workflows.
 #
 # Runs on every pull request. A push to main does not start it here:
 # release.yml calls it on that push and creates a release only if it passes,
@@ -15,21 +16,37 @@ permissions:
   contents: read
 
 jobs:
+  # Pinned actions, narrow Robot App tokens, secrets only in jobs that name
+  # an environment and build nothing, releases only from main.
+  workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ruby .github/scripts/check-workflows.rb
+      - run: shellcheck .github/scripts/*.sh .github/scripts/test/*.sh
+      - run: sh .github/scripts/test/require-release-tag.test.sh
+
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
 
   # A release also ships macOS archives for the Homebrew tap, so prove both
   # of those targets still build and the tests pass on macOS.
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup target add x86_64-apple-darwin
-      - run: cargo test
-      - run: cargo build --release --target aarch64-apple-darwin
-      - run: cargo build --release --target x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target aarch64-apple-darwin
+      - run: cargo build --locked --release --target x86_64-apple-darwin
