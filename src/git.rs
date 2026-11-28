@@ -617,10 +617,11 @@ fn own_names() -> Vec<String> {
 /// it is a plain one: a name, or an IPv6 address in brackets. Neither it nor
 /// the user starts with `-`, which ssh would read as an option.
 fn host_of(rest: &str) -> Option<&str> {
-    // Up to whatever any reader of the address would end it at, and with
-    // nothing two readers could split differently.
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains(['\\', ' ']) {
+    // Up to the first `/`, where git ends it for ssh, with nothing in it
+    // that another reader ends it at instead: curl ends it at `?` or `#`,
+    // and some readers at `\\`.
+    let authority = rest.split('/').next()?;
+    if authority.contains(['?', '#', '\\', ' ']) {
         return None;
     }
     let host = match authority.rsplit_once('@') {
@@ -2230,6 +2231,11 @@ mod tests {
             "http://127.0.0.1@example.com/web.git",
             "http://example.com#@127.0.0.1/web.git",
             "http://example.com\\@127.0.0.1/web.git",
+            // A host that ssh, which ends it only at the first `/`, reads
+            // as this machine.
+            "ssh://evil.example#@127.0.0.1/web.git",
+            "ssh://evil.example?@localhost/web.git",
+            "https://evil.example?@github.com/web.git",
             "git://example.com/web.git",
             "git+ssh://example.com/web.git",
             "HTTPS://github.com/octo/web.git",
