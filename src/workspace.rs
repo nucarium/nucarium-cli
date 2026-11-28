@@ -57,7 +57,8 @@ const CHECKOUT: &str = "checkout";
 /// Why git's record of a checked-out worktree is locked while the worktree
 /// moves into its session.
 const MOVING: &str = "moving into its session\n";
-/// The most stale checkouts one sweep removes.
+/// The most stale checkouts one sweep removes, and the most files or links
+/// under a checkout's name.
 const MAX_CHECKOUTS: usize = 1024;
 /// The most of a repo's records of worktrees one sweep looks at.
 const MAX_RECORDS: usize = 10_000;
@@ -682,16 +683,34 @@ impl Workspace {
         let Ok(above) = self.checkouts(false) else {
             return;
         };
-        let left: Vec<(String, paths::Dir)> = above
-            .names_where(MAX_CHECKOUTS, |name| {
-                paths::is_temporary_name(name, CHECKOUT)
-            })
-            .into_iter()
-            .filter_map(|name| {
-                let dir = above.at(&name).ok()?;
-                dir.lock(true, false).ok()?.then_some((name, dir))
-            })
-            .collect();
+        // Only what the sweep removes counts toward its limits: a folder
+        // another holds, or any number of entries under a checkout's name
+        // that are not folders, hide no stale checkout. Nothing is removed
+        // until the listing is done, so that none is passed over.
+        let mut left: Vec<(String, paths::Dir)> = Vec::new();
+        let mut strays: Vec<String> = Vec::new();
+        above.each_name(|name| {
+            if !paths::is_temporary_name(name, CHECKOUT) {
+                return true;
+            }
+            match above.look(name) {
+                Ok(entry) if entry.dir => {
+                    if let Ok(dir) = above.at(name) {
+                        if dir.lock(true, false).unwrap_or(false) {
+                            left.push((name.to_string(), dir));
+                        }
+                    }
+                }
+                Ok(_) if strays.len() < MAX_CHECKOUTS => strays.push(name.to_string()),
+                _ => {}
+            }
+            left.len() < MAX_CHECKOUTS
+        });
+        // A file or a link: removed, never followed. A folder put in its
+        // place since is not removed.
+        for name in strays {
+            let _ = above.unlink(&name);
+        }
         if left.is_empty() {
             return;
         }
@@ -3026,6 +3045,46 @@ mod tests {
         assert!(still.is_empty(), "left after one sweep: {still:?}");
         assert!(checkouts.join("other0").is_dir());
         assert!(checkouts.join("other2999").is_dir());
+    }
+
+    #[test]
+    fn files_and_links_named_like_checkouts_hide_no_stale_checkout_from_a_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        nucleus(&root);
+        let checkouts = root.join(".worktrees").join(".checkouts");
+        fs::create_dir_all(&checkouts).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("kept"), "kept").unwrap();
+        let mut files = Vec::new();
+        let mut links = Vec::new();
+        for _ in 0..3000 {
+            let file = checkouts.join(paths::temporary_name("checkout"));
+            fs::write(&file, "").unwrap();
+            files.push(file);
+            let link = checkouts.join(paths::temporary_name("checkout"));
+            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+            links.push(link);
+        }
+        let left: Vec<PathBuf> = (0..5)
+            .map(|_| checkouts.join(paths::temporary_name("checkout")))
+            .collect();
+        for folder in &left {
+            fs::create_dir_all(folder).unwrap();
+        }
+
+        checking_out_in(&root, ".worktrees/.checkouts")
+            .prune_worktrees()
+            .unwrap();
+
+        let still: Vec<&PathBuf> = left.iter().filter(|folder| folder.exists()).collect();
+        assert!(still.is_empty(), "left after one sweep: {still:?}");
+        let gone = |entry: &&PathBuf| fs::symlink_metadata(entry).is_err();
+        assert!(files.iter().any(|file| gone(&file)));
+        assert!(links.iter().any(|link| gone(&link)));
+        // A link is removed, never what it names.
+        assert_eq!(fs::read_to_string(elsewhere.join("kept")).unwrap(), "kept");
     }
 
     #[test]

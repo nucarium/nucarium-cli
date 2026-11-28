@@ -671,37 +671,51 @@ impl Dir {
     /// any number of them cannot hide the ones it takes.
     pub fn names_where(&self, limit: usize, keep: impl Fn(&str) -> bool) -> Vec<String> {
         let mut names = Vec::new();
+        if limit > 0 {
+            self.each_name(|name| {
+                if keep(name) {
+                    names.push(name.to_string());
+                }
+                names.len() < limit
+            });
+        }
+        names
+    }
+
+    /// Give `visit` the name of each entry, `.` and `..` aside, until it
+    /// returns false or there are no more. An entry removed from this
+    /// folder while it runs may make it pass over another.
+    pub fn each_name(&self, mut visit: impl FnMut(&str) -> bool) {
         // A descriptor of its own for the listing, which closes it.
         // SAFETY: `fcntl` duplicates a descriptor this folder owns.
         let Ok(fd) = checked(unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })
         else {
-            return names;
+            return;
         };
         // SAFETY: `fd` is ours; on success the listing owns it.
         let listing = unsafe { libc::fdopendir(fd) };
         if listing.is_null() {
             // SAFETY: `fdopendir` failed, so `fd` is still ours to close.
             unsafe { libc::close(fd) };
-            return names;
+            return;
         }
         // SAFETY: `listing` is a valid listing until `closedir` below; each
         // entry `readdir` returns is valid until the next call.
         unsafe {
             libc::rewinddir(listing);
-            while names.len() < limit {
+            loop {
                 let entry = libc::readdir(listing);
                 if entry.is_null() {
                     break;
                 }
                 let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr());
                 let name = name.to_string_lossy();
-                if name != "." && name != ".." && keep(&name) {
-                    names.push(name.into_owned());
+                if name != "." && name != ".." && !visit(&name) {
+                    break;
                 }
             }
             libc::closedir(listing);
         }
-        names
     }
 }
 
