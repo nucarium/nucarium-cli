@@ -114,6 +114,12 @@ const CLAIMED_KEYS: usize = answer::MAX_SESSIONS;
 /// driver's sessions at once. A claim beyond either limit is not noted: the
 /// claims are the box's own, but a container chooses how many it makes.
 const CLAIMS_PER_KEY: usize = 8;
+/// The most sessions a driver's memory file keeps. A look lists at most
+/// [`answer::MAX_SESSIONS`]; looks cut short that each list new ones would
+/// otherwise grow the file for ever. Past this, the sessions longest without
+/// news and not in the latest look are forgotten, each ended first if it was
+/// ever reported.
+pub const MAX_REMEMBERED: usize = 4 * answer::MAX_SESSIONS;
 
 /// What a driver's agent is doing, in the daemon's words. An adapter maps
 /// its driver's documented state words to these and says nothing for a word
@@ -576,7 +582,9 @@ pub fn memory_file(state_dir: &Path, environment: &str) -> PathBuf {
 /// What the last look at an environment's driver left, or nothing when
 /// there has been none. One small file: the heartbeat reads it.
 pub fn read_memory(state_dir: &Path, environment: &str) -> Option<Memory> {
-    let text = fs::read_to_string(memory_file(state_dir, environment)).ok()?;
+    // Far more than [`MAX_REMEMBERED`] sessions take; a file past it is no
+    // memory this program wrote.
+    let text = paths::read_plain(&memory_file(state_dir, environment), 4 * 1024 * 1024).ok()?;
     let mut memory: Memory = serde_json::from_str(&text).ok()?;
     // The file is the box's own, and something else may have written to it.
     memory.sessions.retain(|id, _| valid_session_id(id));
@@ -1266,6 +1274,28 @@ pub fn apply(
                     emit(&Seen::bare(&id), &[EventType::SessionEnd], &mut written);
                 }
                 memory.sessions.remove(&id);
+            }
+        }
+    }
+    // However many looks cut short each list new sessions, the memory keeps
+    // no more than its cap: those longest without news, and not in this
+    // look, go first, and one that was reported is ended as it goes.
+    let over = memory.sessions.len().saturating_sub(MAX_REMEMBERED);
+    if over > 0 {
+        let mut oldest: Vec<(u64, String)> = memory
+            .sessions
+            .iter()
+            .filter(|(id, _)| !seen.contains(*id))
+            .map(|(id, known)| (known.beat_ms, id.clone()))
+            .collect();
+        oldest.sort();
+        for (_, id) in oldest.into_iter().take(over) {
+            if memory
+                .sessions
+                .remove(&id)
+                .is_some_and(|known| !known.silent)
+            {
+                emit(&Seen::bare(&id), &[EventType::SessionEnd], &mut written);
             }
         }
     }
@@ -2727,6 +2757,40 @@ mod tests {
             standing_claim(&settings, "client-a", "s1"),
             Some(("t3".to_string(), "thread-7".to_string()))
         );
+    }
+
+    #[test]
+    fn looks_cut_short_with_new_ids_each_time_never_grow_the_memory_past_its_cap() {
+        let (_dir, settings) = rig();
+        let environment = settings.environment("t3").unwrap();
+        let mut memory = Memory::new("t3code");
+        let rounds = MAX_REMEMBERED / answer::MAX_SESSIONS + 2;
+        for round in 0..rounds {
+            // Idle and before the driver's first good look, so nothing is
+            // written and the test stays quick; the last look is a live one.
+            let last = round + 1 == rounds;
+            memory.baseline = last && memory.baseline;
+            let phase = if last { Phase::Working } else { Phase::Idle };
+            let sessions = (0..answer::MAX_SESSIONS)
+                .map(|n| seen(&format!("r{round}-{n}"), phase))
+                .collect();
+            let look = Ok(Look {
+                sessions,
+                complete: false,
+                ..Look::default()
+            });
+            applied(&settings, environment, &mut memory, look, at(round as u64));
+            let _ = fs::remove_dir_all(&settings.spool_dir);
+            assert!(
+                memory.sessions.len() <= MAX_REMEMBERED,
+                "{}",
+                memory.sessions.len()
+            );
+        }
+        assert_eq!(memory.sessions.len(), MAX_REMEMBERED);
+        // What the last look listed is all still known.
+        let last = MAX_REMEMBERED / answer::MAX_SESSIONS + 1;
+        assert!(memory.sessions.contains_key(&format!("r{last}-0")));
     }
 
     #[test]

@@ -41,7 +41,7 @@ struct Listing {
     /// `agent_list` for the answer to `agent.list`.
     #[serde(default, rename = "type", deserialize_with = "short_string")]
     kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "allowlist::list")]
     agents: Option<Vec<Nested<Agent>>>,
 }
 
