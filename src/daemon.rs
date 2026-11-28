@@ -445,6 +445,9 @@ pub struct Daemon {
     /// The sessions whose agent process the last look did not find, with
     /// the process it looked for and when it first missed it.
     unseen: BTreeMap<(String, String), (Identity, SystemTime)>,
+    /// The spool folders, and the environments, a record was removed for
+    /// because the folder does not speak for it. Each is logged once.
+    refusals: BTreeSet<(String, Option<String>)>,
 }
 
 impl Daemon {
@@ -460,6 +463,7 @@ impl Daemon {
             proc_root: process::proc_root(),
             last_process_check: None,
             unseen: BTreeMap::new(),
+            refusals: BTreeSet::new(),
             heartbeat: HeartbeatState {
                 interval_s: settings.heartbeat_interval.as_secs(),
                 ..HeartbeatState::default()
@@ -789,11 +793,35 @@ impl Daemon {
                 .settings
                 .environment(env_id)
                 .is_some_and(|environment| {
-                    environment.driver.is_some()
+                    environment.container().is_none()
+                        || environment.driver.is_some()
                         || record.event.kind == EventType::Outcome
                         || !spool::has_spoken(&self.settings.state_dir, &environment.name)
                 }),
         }
+    }
+
+    /// What to say, once for each folder and environment, of a record
+    /// removed because its folder does not speak for the environment it
+    /// names.
+    fn refusal(&self, origin: Origin<'_>, record: &Record) -> ((String, Option<String>), String) {
+        let folder = match origin {
+            Origin::Shared => self.settings.spool_dir.display().to_string(),
+            Origin::Daemon => "the daemon's own spool".to_string(),
+            Origin::Own(environment) => format!("environment {}'s own spool", environment.name),
+        };
+        // Only a configured environment is named: what a record says is not.
+        let named = self
+            .settings
+            .environment(&record.event.env_id)
+            .map(|environment| environment.name.clone());
+        let line = match &named {
+            Some(name) => {
+                format!("{folder}: removed events for environment {name}: not its folder")
+            }
+            None => format!("{folder}: removed events for an environment not configured here"),
+        };
+        ((folder, named), line)
     }
 
     /// Apply spool files not seen before to the local session state, and keep
@@ -820,6 +848,7 @@ impl Daemon {
         // How many files that are not records each folder has had set aside
         // this pass.
         let mut set_aside = vec![0usize; spools.len()];
+        let mut refusals = Vec::new();
         for (id, at) in waiting {
             let (from, spool) = &spools[at];
             // The same event in a second folder is not a second event. An
@@ -853,9 +882,12 @@ impl Daemon {
             };
             // A record for an environment its folder does not speak for, or
             // of a time no hook wrote one at, is no event.
-            if !self.speaks_for(*from, &record)
-                || !spool::timely(&record, now_ms, self.settings.spool_max_age)
-            {
+            if !self.speaks_for(*from, &record) {
+                refusals.push(self.refusal(*from, &record));
+                spool.remove(&id);
+                continue;
+            }
+            if !spool::timely(&record, now_ms, self.settings.spool_max_age) {
                 spool.remove(&id);
                 continue;
             }
@@ -870,6 +902,11 @@ impl Daemon {
                 .take()
                 .filter(|claim| driver::claim_counts(&self.settings, from.own(), claim));
             taken.push((id, spool.clone(), record, claim));
+        }
+        for (key, line) in refusals {
+            if self.refusals.insert(key) {
+                log(&line);
+            }
         }
         for (id, spool, mut record, claim) in taken {
             let previous = self

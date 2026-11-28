@@ -229,6 +229,41 @@ fn once_a_container_has_written_its_own_folder_the_shared_one_no_longer_speaks_f
 }
 
 #[test]
+fn an_environment_moved_from_its_container_to_the_host_is_heard_from_the_shared_folder() {
+    let rig = Rig::new();
+    rig.configure_in_container("");
+    let mock = gate::watch();
+    rig.sign_in(&mock.url);
+    write(
+        &rig.container_spool(),
+        EventType::PermissionPrompt,
+        0,
+        session("client-a", "in-the-container"),
+    );
+    gate::tick(&rig);
+    // The same environment, now on the host: its hooks write the shared
+    // folder.
+    rig.configure("");
+    write(
+        &rig.spool_dir(),
+        EventType::PermissionPrompt,
+        1,
+        session("client-a", "on-the-host"),
+    );
+    gate::tick(&rig);
+    let mut told = names(&sent(&mock));
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            ("client-a".to_string(), "in-the-container".to_string()),
+            ("client-a".to_string(), "on-the-host".to_string()),
+        ]
+    );
+    assert!(rig.spooled().is_empty());
+}
+
+#[test]
 fn a_record_from_the_future_or_with_an_id_no_hook_makes_holds_no_session_still() {
     let rig = Rig::new();
     rig.configure_in_container("");
