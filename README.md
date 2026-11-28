@@ -1538,6 +1538,9 @@ there:
   choosing: their config is checked, and where they point is not, unless the
   driver runs in a container. Then they must point inside the folders of the
   environments in that container.
+- It checks a new worktree out in `.seeds/.checkouts` and moves it into its
+  session. Without that folder, or with `.seeds` a link or on another volume
+  than `.worktrees`, nothing is checked out.
 - It follows no link in place of `.worktrees` or of a session folder, and
   reads a session's manifest only up to 1 MiB and never through a link. It
   writes a session's manifest and `AGENTS.md` as new files put in place of
