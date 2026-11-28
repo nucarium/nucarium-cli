@@ -217,8 +217,9 @@ github_token_file = "/run/agent-tokens/github"
 branch_prefix = "workspace"
 # Where a new worktree is checked out before it moves into its session: a
 # folder in the nucleus, from its root, that sessions cannot write, on the
-# same mount as .worktrees. Default: ".seeds/.checkouts". In a container
-# whose sessions run with no sandbox, ".worktrees/.checkouts".
+# same mount as .worktrees. Not .repos, .worktrees or .seeds, and not in
+# .repos, a session or a seed folder. Default: ".seeds/.checkouts". In a
+# container whose sessions run with no sandbox, ".worktrees/.checkouts".
 checkouts = ".seeds/.checkouts"
 ```
 
@@ -1549,7 +1550,8 @@ there:
 - It checks a new worktree out in the checkouts folder (`.seeds/.checkouts`
   unless the config names another) and moves it into its session. When that
   folder cannot be made or written, has a link on its way, or is on another
-  volume than `.worktrees`, nothing is checked out.
+  volume than `.worktrees`, nothing is checked out. A folder a checkout
+  stopped part way leaves there is removed later; nothing else there is.
 - It follows no link in place of `.worktrees` or of a session folder, and
   reads a session's manifest only up to 1 MiB and never through a link. It
   writes a session's manifest and `AGENTS.md` as new files put in place of

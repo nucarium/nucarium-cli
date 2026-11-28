@@ -52,7 +52,28 @@ fn checkouts_of(value: Option<PathBuf>) -> Result<PathBuf> {
             path.display()
         );
     }
+    if !a_folder_of_its_own(&path) {
+        bail!(
+            "checkouts cannot be .repos, .worktrees or .seeds, or a folder in .repos, a session or a seed folder: {}",
+            path.display()
+        );
+    }
     Ok(path)
+}
+
+/// False for `.repos`, `.worktrees` or `.seeds`, for a folder in `.repos`,
+/// and for one in a session's or a seed folder: in `.worktrees` or `.seeds`
+/// below a folder whose name has no leading dot.
+fn a_folder_of_its_own(path: &Path) -> bool {
+    let parts: Vec<&std::ffi::OsStr> = path.iter().collect();
+    match parts.as_slice() {
+        [first, ..] if *first == ".repos" => false,
+        [first] => *first != ".worktrees" && *first != ".seeds",
+        [first, second, ..] if *first == ".worktrees" || *first == ".seeds" => {
+            second.as_encoded_bytes().starts_with(b".")
+        }
+        _ => true,
+    }
 }
 
 /// The config file: `NUCLEATE_CONFIG`, or `~/.config/nucleate/config.toml`.

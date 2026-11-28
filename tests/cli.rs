@@ -994,6 +994,48 @@ fn a_checkouts_folder_outside_the_nucleus_is_refused() {
     assert!(!f.root.parent().unwrap().join("elsewhere").exists());
 }
 
+#[test]
+fn a_checkouts_folder_that_holds_or_is_in_the_nucleus_own_folders_is_refused() {
+    let f = Fixture::new();
+    let config = f.home.join(".config").join("nucleate");
+    fs::create_dir_all(&config).unwrap();
+    for value in [
+        ".worktrees",
+        ".seeds",
+        ".repos",
+        ".repos/.checkouts",
+        ".worktrees/s1",
+        ".worktrees/s1/.checkouts",
+        ".seeds/octo",
+        ".seeds/web/.checkouts",
+    ] {
+        fs::write(
+            config.join("config.toml"),
+            format!("checkouts = \"{value}\"\n"),
+        )
+        .unwrap();
+
+        let out = f.run(&f.root, &["create-session", "s1", "demo"]);
+
+        assert!(!out.status.success(), "{value} was taken");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(value), "{said}");
+        assert!(!f.session("s1").exists());
+    }
+    for value in [".worktrees/.checkouts", ".seeds/.checkouts", "staging"] {
+        fs::write(
+            config.join("config.toml"),
+            format!("checkouts = \"{value}\"\n"),
+        )
+        .unwrap();
+        let name = format!("s{}", value.len());
+
+        f.ok(&f.root, &["create-session", &name, "demo"]);
+
+        assert!(f.session(&name).join("demo").join("README.md").is_file());
+    }
+}
+
 /// Wait for `command` to finish, for a minute at most.
 fn finished_within_a_minute(mut command: Command, payload: &str) -> Output {
     let mut child = command
@@ -1026,7 +1068,7 @@ fn a_lock_someone_else_holds_in_the_checkouts_folder_is_not_waited_for() {
     let checkouts = f.root.join(".seeds").join(".checkouts");
     // A session holds the folder, and a stopped checkout's folder in it,
     // locked.
-    let stopped = checkouts.join(".checkout.held");
+    let stopped = checkouts.join(".checkout.1.0.0123456789abcdef.tmp");
     fs::create_dir_all(&stopped).unwrap();
     let above = nucleate::paths::Dir::open(&checkouts, false).unwrap();
     assert!(above.lock(true, false).unwrap());

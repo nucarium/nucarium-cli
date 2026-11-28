@@ -88,6 +88,30 @@ pub(crate) fn temporary_name(name: &str) -> String {
     )
 }
 
+/// True for a name [`temporary_name`] gives beside `name`, and for no other.
+pub(crate) fn is_temporary_name(found: &str, name: &str) -> bool {
+    let Some(rest) = found
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    match rest.split('.').collect::<Vec<_>>().as_slice() {
+        [process, write, random] => {
+            number(process)
+                && number(write)
+                && random.len() == 16
+                && random
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        _ => false,
+    }
+}
+
 /// Make a new file only its owner can read. Anything already under the
 /// name, a link included, is an error and is left as it is.
 fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
@@ -699,6 +723,32 @@ mod tests {
     fn fifo(path: &Path) {
         let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn only_a_temporary_name_given_beside_a_name_is_taken_for_one() {
+        assert!(is_temporary_name(&temporary_name("checkout"), "checkout"));
+        assert!(is_temporary_name(
+            ".checkout.12.0.0123456789abcdef.tmp",
+            "checkout"
+        ));
+        for other in [
+            "checkout",
+            ".checkouts",
+            ".checkout.dead",
+            ".checkout.12.0.0123456789abcdef",
+            ".checkout.12.0.0123456789ABCDEF.tmp",
+            ".checkout.12.0.0123456789abcde.tmp",
+            ".checkout.12.0123456789abcdef.tmp",
+            ".checkout.x.0.0123456789abcdef.tmp",
+            ".checkout..0.0123456789abcdef.tmp",
+            ".checkout.12.0.0123456789abcdef.tmp/..",
+            ".manifest.12.0.0123456789abcdef.tmp",
+            "web",
+            "s1",
+        ] {
+            assert!(!is_temporary_name(other, "checkout"), "{other}");
+        }
     }
 
     #[test]

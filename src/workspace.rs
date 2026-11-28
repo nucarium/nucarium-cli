@@ -51,6 +51,9 @@ const MAX_SEED: u64 = 64 * 1024 * 1024;
 const MAX_POINTER: u64 = 4096;
 /// Beside a checkout's worktree in [`Staging`], the branch git made for it.
 const MADE_BRANCH: &str = ".branch";
+/// What the folders checkouts make in the checkouts folder are named
+/// beside: [`paths::temporary_name`] of it. A sweep removes nothing else.
+const CHECKOUT: &str = "checkout";
 /// Why git's record of a checked-out worktree is locked while the worktree
 /// moves into its session.
 const MOVING: &str = "moving into its session\n";
@@ -95,7 +98,7 @@ impl Staging {
             );
         }
         for _ in 0..STAGING_TRIES {
-            let name = paths::temporary_name("checkout");
+            let name = paths::temporary_name(CHECKOUT);
             above
                 .make_dir(&name, 0o700)
                 .with_context(|| format!("cannot check out in {}", at.display()))?;
@@ -629,12 +632,16 @@ impl Workspace {
         })
     }
 
-    /// True for a worktree in a folder of the checkouts folder: one being
-    /// checked out, or left by a checkout stopped part way.
+    /// True for a worktree in a folder a checkout made in the checkouts
+    /// folder: one being checked out, or left by a checkout stopped part way.
     fn staged(&self, path: &Path) -> bool {
         let checkouts = Self::resolved(&self.checkouts_dir);
-        let resolved = Self::resolved(path);
-        resolved != checkouts && resolved.starts_with(&checkouts)
+        Self::resolved(path)
+            .strip_prefix(&checkouts)
+            .ok()
+            .and_then(|inside| inside.components().next())
+            .and_then(|first| first.as_os_str().to_str())
+            .is_some_and(|first| paths::is_temporary_name(first, CHECKOUT))
     }
 
     /// The checkouts folder, held open: reached from the nucleus's root a
@@ -657,10 +664,11 @@ impl Workspace {
     }
 
     /// Remove what checkouts stopped before their worktree moved into a
-    /// session left in the checkouts folder: a folder there that no running
-    /// checkout holds locked. The folder goes, all of it, never through a
-    /// link, then git's records of the worktrees that were in it, and the
-    /// branch git made. A record whose worktree had moved into its session
+    /// session left in the checkouts folder: a folder there named as a
+    /// checkout names its own, that no running checkout holds locked.
+    /// Nothing else in the folder is touched. The folder goes, all of it,
+    /// never through a link, then git's records of the worktrees that were
+    /// in it, and the branch git made. A record whose worktree had moved into its session
     /// is kept, and so is that branch. No lock is waited for: a folder
     /// someone else holds is left for a later sweep.
     fn sweep_checkouts(&self) {
@@ -670,6 +678,7 @@ impl Workspace {
         let left: Vec<(String, paths::Dir)> = above
             .names(MAX_CHECKOUTS)
             .into_iter()
+            .filter(|name| paths::is_temporary_name(name, CHECKOUT))
             .filter_map(|name| {
                 let dir = above.at(&name).ok()?;
                 dir.lock(true, false).ok()?.then_some((name, dir))
@@ -2614,7 +2623,7 @@ mod tests {
         let (_, in_demo) = clone("demo.git");
         let (other, in_other) = clone("other.git");
         // A checkout of demo stopped before the move.
-        let dead = root.join(CHECKOUTS).join(".checkout.dead");
+        let dead = root.join(CHECKOUTS).join(paths::temporary_name("checkout"));
         fs::create_dir_all(&dead).unwrap();
         let left = dead.join("helper-demo");
         git(&[
@@ -2686,7 +2695,7 @@ mod tests {
         let checkouts = root.join(CHECKOUTS);
 
         // A checkout stopped after git made its worktree, before the move.
-        let dead = checkouts.join(".checkout.dead");
+        let dead = checkouts.join(paths::temporary_name("checkout"));
         fs::create_dir_all(&dead).unwrap();
         let left = dead.join("helper-demo");
         git(&[
@@ -2702,7 +2711,7 @@ mod tests {
         fs::write(dead.join(MADE_BRANCH), "workspace/helper\n").unwrap();
         // One stopped while git made its worktree: the record still locked,
         // the folder with no `.git` yet.
-        let early = checkouts.join(".checkout.early");
+        let early = checkouts.join(paths::temporary_name("checkout"));
         fs::create_dir_all(&early).unwrap();
         let begun = early.join("third-demo");
         git(&[
@@ -2720,7 +2729,7 @@ mod tests {
         fs::write(record.join("locked"), "initializing\n").unwrap();
         fs::write(early.join(MADE_BRANCH), "workspace/third\n").unwrap();
         // A checkout still running, its folder locked.
-        let live = checkouts.join(".checkout.live");
+        let live = checkouts.join(paths::temporary_name("checkout"));
         fs::create_dir_all(&live).unwrap();
         let running = live.join("other-demo");
         git(&[
@@ -2830,7 +2839,7 @@ mod tests {
             elsewhere.to_str().unwrap(),
             "main",
         ]);
-        let dead = root.join(CHECKOUTS).join(".checkout.dead");
+        let dead = root.join(CHECKOUTS).join(paths::temporary_name("checkout"));
         fs::create_dir_all(&dead).unwrap();
         let left = dead.join("helper-demo");
         git_ok(&[
@@ -2864,7 +2873,7 @@ mod tests {
         let (bare, in_bare) = demo_repo(&root);
         // Stopped after the move, before git's record was told where the
         // worktree went.
-        let dead = root.join(CHECKOUTS).join(".checkout.dead");
+        let dead = root.join(CHECKOUTS).join(paths::temporary_name("checkout"));
         fs::create_dir_all(&dead).unwrap();
         let staged = dead.join("helper-demo");
         git_ok(&[
@@ -2892,6 +2901,92 @@ mod tests {
         assert!(branches.contains("workspace/helper"), "{branches}");
         let on = git_ok(&["-C", moved.to_str().unwrap(), "branch", "--show-current"]);
         assert_eq!(on.trim(), "workspace/helper");
+    }
+
+    /// A workspace in `root` whose checkouts folder is `checkouts`.
+    fn checking_out_in(root: &Path, checkouts: &str) -> Workspace {
+        Workspace::new(Config {
+            checkouts: checkouts.into(),
+            ..workspace_at(root).config
+        })
+    }
+
+    #[test]
+    fn a_sweep_of_a_checkouts_folder_beside_sessions_removes_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (_, session) = nucleus(&root);
+        let written = manifest(&[("web", "octo/web", "workspace/s1")]);
+        fs::write(
+            session.join(MANIFEST),
+            serde_json::to_string(&written).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(session.join("web")).unwrap();
+        fs::write(session.join("web").join("work.txt"), "unsaved\n").unwrap();
+        let other = root.join(".worktrees").join(".checkout.planted");
+        fs::create_dir_all(&other).unwrap();
+        // One a checkout made and left.
+        let left = root
+            .join(".worktrees")
+            .join(paths::temporary_name("checkout"));
+        fs::create_dir_all(&left).unwrap();
+
+        checking_out_in(&root, ".worktrees")
+            .prune_worktrees()
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(session.join("web").join("work.txt")).unwrap(),
+            "unsaved\n"
+        );
+        assert!(session.join(MANIFEST).is_file());
+        assert!(other.is_dir());
+        assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_sweep_of_a_checkouts_folder_beside_seeds_removes_no_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        nucleus(&root);
+        let seed = root.join(".seeds").join("octo").join("web");
+        fs::create_dir_all(&seed).unwrap();
+        fs::write(seed.join(".env"), "KEY=1\n").unwrap();
+        let flat = root.join(".seeds").join("web").join(".vscode");
+        fs::create_dir_all(&flat).unwrap();
+
+        checking_out_in(&root, ".seeds").prune_worktrees().unwrap();
+
+        assert_eq!(fs::read_to_string(seed.join(".env")).unwrap(), "KEY=1\n");
+        assert!(flat.is_dir());
+    }
+
+    #[test]
+    fn a_worktree_in_the_checkouts_folder_no_checkout_made_keeps_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, _) = nucleus(&root);
+        let (_, in_bare) = demo_repo(&root);
+        // Someone else's worktree there, whose folder is away for now.
+        let theirs = root.join(CHECKOUTS).join("theirs");
+        git_ok(&[
+            &in_bare,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "their/branch",
+            theirs.to_str().unwrap(),
+            "main",
+        ]);
+        let away = root.join("away");
+        fs::rename(&theirs, &away).unwrap();
+
+        workspace.prune_worktrees().unwrap();
+
+        let listed = git_ok(&[&in_bare, "worktree", "list", "--porcelain"]);
+        assert!(listed.contains(theirs.to_str().unwrap()), "{listed}");
     }
 
     #[test]
