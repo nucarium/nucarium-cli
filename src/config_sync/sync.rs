@@ -539,9 +539,7 @@ impl Folder {
     /// which is replaced and never written through. Folders missing on the
     /// way are made.
     fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), Why> {
-        let (dir, name) = self
-            .parent(path, true)?
-            .ok_or(Why::UnsafeDestination)?;
+        let (dir, name) = self.parent(path, true)?.ok_or(Why::UnsafeDestination)?;
         dir.replace_with_mode(name, bytes, mode)
             .map_err(|_| Why::WriteFailed)
     }
@@ -550,9 +548,7 @@ impl Folder {
     /// left empty, up to but not including `keep`, the first part of the
     /// path. A link is removed, never what it names.
     fn remove(&self, path: &str, keep: &str) -> Result<(), Why> {
-        let (dir, name) = self
-            .parent(path, false)?
-            .ok_or(Why::WriteFailed)?;
+        let (dir, name) = self.parent(path, false)?.ok_or(Why::WriteFailed)?;
         dir.unlink(name).map_err(|_| Why::WriteFailed)?;
         let parts: Vec<&str> = path.split('/').collect();
         if parts.first() != Some(&keep) {
@@ -1547,7 +1543,9 @@ mod tests {
             folder.check("skills/review/SKILL.md"),
             Err(Why::UnsafeDestination)
         );
-        assert!(folder.write("skills/review/SKILL.md", b"ours", 0o644).is_err());
+        assert!(folder
+            .write("skills/review/SKILL.md", b"ours", 0o644)
+            .is_err());
         assert!(folder.remove("skills/review/SKILL.md", "skills").is_err());
         assert_eq!(
             fs::read_to_string(elsewhere.path().join("review/SKILL.md")).unwrap(),
@@ -1568,9 +1566,16 @@ mod tests {
         folder
             .write("skills/review/scripts/run.sh", b"#!/bin/sh\n", 0o755)
             .unwrap();
-        assert!(folder.stat("skills/review/scripts/run.sh").unwrap().executable);
+        assert!(
+            folder
+                .stat("skills/review/scripts/run.sh")
+                .unwrap()
+                .executable
+        );
         folder.write("skills/review/SKILL.md", b"x", 0o644).unwrap();
-        folder.remove("skills/review/scripts/run.sh", "skills").unwrap();
+        folder
+            .remove("skills/review/scripts/run.sh", "skills")
+            .unwrap();
         assert!(!config.path().join("skills/review/scripts").exists());
         assert!(config.path().join("skills/review/SKILL.md").is_file());
         folder.remove("skills/review/SKILL.md", "skills").unwrap();

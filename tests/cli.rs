@@ -307,7 +307,15 @@ fn lists_available_repos() {
 fn a_flat_repo_with_a_name_nucleate_would_not_give_is_not_listed() {
     let f = Fixture::new();
     for name in ["-evil.git", ".hidden.git"] {
-        f.git(&f.root, &["init", "-q", "--bare", f.root.join(".repos").join(name).to_str().unwrap()]);
+        f.git(
+            &f.root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                f.root.join(".repos").join(name).to_str().unwrap(),
+            ],
+        );
     }
     let available = f.ok(&f.root, &["available"]);
     let names: Vec<&str> = available
@@ -542,7 +550,11 @@ fn a_seed_is_never_written_through_a_link_the_repo_commits() {
     std::os::unix::fs::symlink(&victim, f.upstream.join(".env")).unwrap();
     std::os::unix::fs::symlink(&outside, f.upstream.join("config")).unwrap();
     fs::write(f.upstream.join(".gitignore"), "").unwrap();
-    fs::write(f.upstream.join(".worktreeinclude"), ".env\nconfig/local.yml\n").unwrap();
+    fs::write(
+        f.upstream.join(".worktreeinclude"),
+        ".env\nconfig/local.yml\n",
+    )
+    .unwrap();
     f.git(&f.upstream, &["add", "-A"]);
     f.git(&f.upstream, &["commit", "-q", "-m", "links"]);
     f.git(&f.bare(), &["fetch", "-q", "origin"]);
@@ -756,7 +768,10 @@ fn the_create_hook_inside_a_session_never_checks_out_outside_it() {
     assert!(out.stdout.is_empty());
 
     assert!(fs::read_dir(&outside).unwrap().next().is_none());
-    assert_eq!(f.git(&f.bare(), &["branch", "--list", "workspace/helper"]), "");
+    assert_eq!(
+        f.git(&f.bare(), &["branch", "--list", "workspace/helper"]),
+        ""
+    );
 }
 
 #[test]

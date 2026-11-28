@@ -1137,15 +1137,15 @@ impl Workspace {
                 let copied = above
                     .iter()
                     .try_fold(None::<paths::Dir>, |at, part| {
-                        at.as_ref().unwrap_or(&worktree).at_or_make(part, 0o777).map(Some)
+                        at.as_ref()
+                            .unwrap_or(&worktree)
+                            .at_or_make(part, 0o777)
+                            .map(Some)
                     })
                     .map_err(anyhow::Error::from)
                     .and_then(|at| copy_seed(&source, at.as_ref().unwrap_or(&worktree), name));
                 if let Err(error) = copied {
-                    eprintln!(
-                        "nucleate: {} not seeded: {error:#}",
-                        relative.display()
-                    );
+                    eprintln!("nucleate: {} not seeded: {error:#}", relative.display());
                 }
             }
         }

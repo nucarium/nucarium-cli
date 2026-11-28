@@ -998,7 +998,11 @@ fn a_link_left_where_a_write_would_put_its_temporary_file_is_never_written_throu
     let fixture = Fixture::applied("");
     // Another environment's settings, which this one's agent can name.
     let victim = fixture.rig.home.dir.join(".claude-client-b/settings.json");
-    put(victim.parent().unwrap(), "settings.json", "{\"theirs\":true}");
+    put(
+        victim.parent().unwrap(),
+        "settings.json",
+        "{\"theirs\":true}",
+    );
     // Links under every name a write of the instructions could think of
     // using beside them, this process's id among them.
     let pid = std::process::id();

@@ -329,7 +329,7 @@ impl Dir {
             },
             modified,
             modified_ns: u32::try_from(stat.st_mtime_nsec).unwrap_or(0),
-            mode: u32::from(stat.st_mode) & 0o7777,
+            mode: (stat.st_mode as u32) & 0o7777,
         })
     }
 
@@ -383,6 +383,8 @@ impl Dir {
 
     /// Make a folder in this one. One already there under that name, a
     /// link included, is an error and is left as it is.
+    // `mode_t` is not the same type on every platform.
+    #[allow(clippy::unnecessary_cast)]
     pub fn make_dir(&self, name: &str, mode: u32) -> std::io::Result<()> {
         let c = c_string(name.as_bytes())?;
         // SAFETY: a descriptor this folder owns, and a valid C string.
@@ -447,7 +449,10 @@ impl Dir {
     /// Make a link `name` in this folder that says `target`. An entry
     /// already under that name is left as it is and is an error.
     pub fn symlink(&self, target: &Path, name: &str) -> std::io::Result<()> {
-        let (to, at) = (c_string(target.as_os_str().as_bytes())?, c_string(name.as_bytes())?);
+        let (to, at) = (
+            c_string(target.as_os_str().as_bytes())?,
+            c_string(name.as_bytes())?,
+        );
         // SAFETY: a descriptor this folder owns, and two valid C strings.
         checked(unsafe { libc::symlinkat(to.as_ptr(), self.0.as_raw_fd(), at.as_ptr()) })
             .map(|_| ())
