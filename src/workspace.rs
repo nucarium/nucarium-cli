@@ -893,6 +893,9 @@ impl Workspace {
             // A GitHub repo is the same repo by its owner and name. One with
             // no owner has only its name, so it must come from the same place.
             if owner != layout::NO_OWNER || self.remote_url(&have.bare) == url {
+                // One with no address kept, made before addresses were kept,
+                // say, keeps this one from now on.
+                self.git.keep_remote_if_none(&have.bare, url)?;
                 return Ok(Cloned {
                     repo: have,
                     already_present: true,

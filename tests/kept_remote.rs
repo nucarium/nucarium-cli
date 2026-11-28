@@ -200,3 +200,105 @@ fn a_repo_cloned_before_remotes_were_kept_keeps_the_one_it_has_when_first_seen()
     assert!(!git(&rig.upstream, &["for-each-ref", "refs/wip"]).is_empty());
     assert!(git(&elsewhere, &["for-each-ref", "refs/wip"]).is_empty());
 }
+
+/// A repo of `rig`'s nucleus, by its label, from a housekeeping report.
+fn repo_report<'a>(report: &'a Value, repo: &str) -> &'a Value {
+    report["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["repo"] == repo)
+        .unwrap_or_else(|| panic!("no {repo} in {report}"))
+}
+
+#[test]
+fn a_repo_refused_when_first_seen_learns_its_remote_once_it_passes() {
+    let rig = Rig::new();
+    rig.session("fix-login");
+    // As a nucleate from before left it, with a setting the check refuses,
+    // on a box that only reports what it would refuse.
+    let _ = fs::remove_dir_all(kept(&rig));
+    git(&rig.bare(), &["config", "pull.rebase", "true"]);
+    rig.configure("[git]\nvetting = \"report\"\n");
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "web")["ok"], true, "{report}");
+
+    // Put right, on a box that now refuses: it has the remote it had.
+    git(&rig.bare(), &["config", "--unset", "pull.rebase"]);
+    rig.configure("");
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "web")["ok"], true, "{report}");
+    let created = run(rig.nucleate().args(["create-session", "later", "web"]), "");
+    assert!(created.status.success(), "{}", stderr(&created));
+}
+
+#[test]
+fn a_nucleus_the_daemon_does_not_run_learns_its_remotes_when_first_used() {
+    let rig = Rig::new();
+    let other = rig.home.dir.join("client-b");
+    let mut init = rig.home.nucleate();
+    let made = run(init.arg("--root").arg(&other).arg("init"), "");
+    assert!(made.status.success(), "{}", stderr(&made));
+    let mut clone = rig.home.nucleate();
+    let cloned = run(
+        clone
+            .arg("--root")
+            .arg(&other)
+            .args(["clone", &rig.remote()]),
+        "",
+    );
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    // As a nucleate from before left both; the daemon runs only the first.
+    let _ = fs::remove_dir_all(kept(&rig));
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "web")["ok"], true, "{report}");
+
+    let mut session = rig.home.nucleate();
+    let created = run(
+        session
+            .arg("--root")
+            .arg(&other)
+            .args(["create-session", "s1", "web"]),
+        "",
+    );
+    assert!(created.status.success(), "{}", stderr(&created));
+}
+
+#[test]
+fn cloning_a_repo_again_keeps_the_address_of_one_that_has_none() {
+    let rig = Rig::new();
+    // The daemon has seen the nucleus: a repo made after that, by hand, has
+    // no address kept.
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "web")["ok"], true, "{report}");
+    let api = rig.home.dir.join("upstream").join("api");
+    fs::create_dir_all(&api).unwrap();
+    git(&api, &["init", "-q", "-b", "main"]);
+    git(&api, &["commit", "-q", "--allow-empty", "-m", "api"]);
+    let url = remote_of(&api);
+    let bare = rig.bare().parent().unwrap().join("api.git");
+    git(
+        &rig.home.dir,
+        &["clone", "-q", "--bare", &url, bare.to_str().unwrap()],
+    );
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "api")["ok"], false, "{report}");
+
+    let cloned = run(rig.nucleate().args(["clone", &url]), "");
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    assert_eq!(stdout_json(&cloned)["already_present"], true);
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "api")["ok"], true, "{report}");
+
+    // Cloned again from somewhere else, it keeps the address it has.
+    let (elsewhere, other_url) = elsewhere(&rig);
+    git(&bare, &["config", "remote.origin.url", &other_url]);
+    let again = run(rig.nucleate().args(["clone", &other_url, "--name", "api"]), "");
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_eq!(stdout_json(&again)["already_present"], true);
+    git(&elsewhere, &["branch", "planted"]);
+    let report = housekeeping(&rig, &["refresh"]);
+    assert_eq!(repo_report(&report, "api")["ok"], true, "{report}");
+    let fetched = git(&bare, &["for-each-ref", "refs/remotes/origin"]);
+    assert!(!fetched.contains("planted"), "{fetched}");
+}

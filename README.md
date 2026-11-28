@@ -79,7 +79,7 @@ into remote-tracking refs so that fetching never rewrites a branch a session
 has checked out, and records the remote's default branch. It prints one entry
 in the shape `nucleate available` uses, `{ "repo", "label", "bare" }`, with
 `"already_present"`: cloning a repo that is already there, however its owner
-and name are capitalised, finds it and changes nothing.
+and name are capitalised, finds it and changes nothing in it.
 
 `<url>` is an address git reaches over https or ssh: `https://…`, `ssh://…` or
 `git@host:path`. A folder on this machine, a `file://` address, `git://`,
@@ -88,13 +88,16 @@ and nothing is made: see [Git in session repos](#git-in-session-repos).
 
 The address is kept, apart from the repo, in `~/.config/nucleated/remotes/`.
 Every fetch and push `nucleate` and the daemon make for the repo goes there,
-whatever the repo's config says later. The first housekeeping run after an
-upgrade keeps, for each repo already there, the address its config has then;
-after that, a repo `nucleate clone` did not make has no address, and is
-never fetched or pushed. A repo moved to its owner folder keeps its address.
-In a container, no address is kept: fetches and pushes go to the repo's
-`origin`.
-To move a repo to another address, clone it again.
+whatever the repo's config says later. The first housekeeping run over a
+nucleus keeps, for each repo already there, the address its config has then.
+A repo the check refuses then keeps the address its config has the first
+time the check takes it. After that run, a repo `nucleate clone` did not make
+has no address, and is never fetched or pushed; `nucleate clone <url>` of it
+keeps `<url>` as its address. In a nucleus the daemon does not run, each
+repo keeps the address its config has when it is first fetched. A repo moved
+to its owner folder keeps its address. In a container, no address is kept:
+fetches and pushes go to the repo's `origin`.
+To move a repo to another address, remove it and clone it again.
 
 A repo is available when its clone exists. Its label is `owner/name`, and two
 owners' repos of the same name live side by side. `<owner>` is the repo's

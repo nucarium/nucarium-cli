@@ -907,18 +907,6 @@ fn kept_remotes_beside(config_file: &Path) -> Option<remotes::Remotes> {
     remotes_dir(config_file).map(remotes::Remotes::at)
 }
 
-/// True once [`adopt_remotes`] has run for the remotes kept in `dir`.
-pub fn remotes_adopted(dir: &Path) -> Result<bool> {
-    remotes::Remotes::at(dir.to_path_buf()).adopted()
-}
-
-/// Learn no more remotes from a repository's config: from now on, a
-/// repository has a remote kept in `dir` only if `nucleate clone` made it.
-/// For once each repository already there has had its remote learned.
-pub fn adopt_remotes(dir: &Path) -> Result<()> {
-    remotes::Remotes::at(dir.to_path_buf()).adopt()
-}
-
 impl Guarded {
     /// `repos` is the nucleus's `.repos`, or nothing for a driver's worktrees.
     pub fn new(repos: Option<PathBuf>, vetting: Vetting) -> Guarded {
@@ -1366,10 +1354,24 @@ impl Remote {
 }
 
 impl Guarded {
-    /// The remote kept for the repository at `dir`. Until [`adopt_remotes`]
-    /// has run, one with none yet gets the one its config names, if the
-    /// check takes it and it is the only one: a repository made before
-    /// remotes were kept. After that, one with none has none.
+    /// The nucleus's repos folder, resolved, as its remotes are kept by:
+    /// the folder itself where it is there, else the one it would be.
+    /// Nothing for a driver's worktrees.
+    fn nucleus(&self) -> Option<PathBuf> {
+        let repos = self.repos.as_ref()?;
+        if let Ok(resolved) = repos.canonicalize() {
+            return Some(resolved);
+        }
+        let parent = repos.parent()?.canonicalize().ok()?;
+        Some(parent.join(repos.file_name()?))
+    }
+
+    /// The remote kept for the repository at `dir`. Until the daemon has
+    /// swept its nucleus ([`Git::adopt_remotes`]), one with none yet gets
+    /// the one its config names, if the check takes it and it is the only
+    /// one: a repository made before remotes were kept, or in a nucleus the
+    /// daemon does not run. After that, one with none has none, unless the
+    /// sweep noted it as waiting. A driver's worktrees learn none.
     fn remote_of(&self, dir: &Path, bare: bool) -> Result<Remote> {
         let Some(remotes) = &self.remotes else {
             return Ok(Remote::Origin);
@@ -1380,7 +1382,11 @@ impl Guarded {
             Err(_) if self.vetting == Vetting::Report => return Ok(Remote::Origin),
             Err(refused) => return Err(refused.into()),
         };
-        let url = remotes.get_or_learn(&pinned.common, || {
+        let may_learn = match self.nucleus() {
+            Some(nucleus) => !remotes.adopted(&nucleus)?,
+            None => false,
+        };
+        let url = remotes.get_or_learn(&pinned.common, may_learn, || {
             let mut command = self.command();
             command
                 .current_dir("/")
@@ -1505,6 +1511,56 @@ impl Git {
         };
         let pinned = guarded.vet(dir, true, false, None)?;
         remotes.keep(&pinned.common, url)
+    }
+
+    /// Keep `url` as the remote of the bare repository `dir`, already
+    /// there, if it has none kept: cloned again from `url`. True if it was
+    /// kept; false where it had one, which it keeps, or where none is kept
+    /// at all.
+    pub fn keep_remote_if_none(&self, dir: &Path, url: &str) -> Result<bool> {
+        let Git::Guarded(guarded) = self else {
+            return Ok(false);
+        };
+        let Some(remotes) = &guarded.remotes else {
+            return Ok(false);
+        };
+        if !remote_address(url) || ssh_resolves_here(url) {
+            bail!("cannot clone {url:?}: a repo is cloned from an https:// or ssh address");
+        }
+        let pinned = guarded.vet(dir, true, false, None)?;
+        remotes.keep_if_none(&pinned.common, url)
+    }
+
+    /// Learn, once, the remote of each of a nucleus's bare repositories,
+    /// as `list` finds them, from its config, then learn no more there: from then on a
+    /// repository in it has a remote only if `nucleate clone` made it, or if
+    /// it is one of these that could not be learned now, refused by the
+    /// check, say, which learns its own the first time it passes. Nothing
+    /// for a nucleus already swept, or where no remotes are kept.
+    pub fn adopt_remotes(&self, list: impl FnOnce() -> Result<Vec<PathBuf>>) -> Result<()> {
+        let Git::Guarded(guarded) = self else {
+            return Ok(());
+        };
+        let (Some(remotes), Some(nucleus)) = (&guarded.remotes, guarded.nucleus()) else {
+            return Ok(());
+        };
+        if remotes.adopted(&nucleus)? {
+            return Ok(());
+        }
+        for bare in &list()? {
+            if let Ok(Remote::At(_)) = guarded.remote_of(bare, true) {
+                continue;
+            }
+            // Only a folder of its own, never a link, in the nucleus.
+            let real = std::fs::symlink_metadata(bare).is_ok_and(|meta| meta.is_dir());
+            let Ok(resolved) = bare.canonicalize() else {
+                continue;
+            };
+            if real && resolved.starts_with(&nucleus) && resolved != nucleus {
+                remotes.wait(&resolved)?;
+            }
+        }
+        remotes.adopt(&nucleus)
     }
 
     /// `git init --bare` a new repository at `dir`. Guarded, git is run from
