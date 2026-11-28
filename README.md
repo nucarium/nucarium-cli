@@ -58,7 +58,7 @@ Everything lives under one workspace root:
     <repo>/                a linked worktree on branch workspace/<session>
   .seeds/<owner>/<repo>/   untracked files to copy into new worktrees
   .seeds/_/<repo>/         the same, for a repo with no GitHub owner
-  .seeds/.checkouts/       where a new worktree is checked out before it moves to its session
+  .seeds/.checkouts/       where a new worktree is checked out before it moves to its session (checkouts in the config)
 ```
 
 Create a nucleus and make a repository available:
@@ -215,6 +215,11 @@ root = "/home/agent/work"
 github_token_file = "/run/agent-tokens/github"
 # Session branches are named <branch_prefix>/<session>. Default: "workspace".
 branch_prefix = "workspace"
+# Where a new worktree is checked out before it moves into its session: a
+# folder in the nucleus, from its root, that sessions cannot write, on the
+# same mount as .worktrees. Default: ".seeds/.checkouts". In a container
+# whose sessions run with no sandbox, ".worktrees/.checkouts".
+checkouts = ".seeds/.checkouts"
 ```
 
 ## Seed files
@@ -1539,9 +1544,10 @@ there:
   choosing: their config is checked, and where they point is not, unless the
   driver runs in a container. Then they must point inside the folders of the
   environments in that container.
-- It checks a new worktree out in `.seeds/.checkouts` and moves it into its
-  session. Without that folder, or with `.seeds` a link or on another volume
-  than `.worktrees`, nothing is checked out.
+- It checks a new worktree out in the checkouts folder (`.seeds/.checkouts`
+  unless the config names another) and moves it into its session. When that
+  folder cannot be made or written, has a link on its way, or is on another
+  volume than `.worktrees`, nothing is checked out.
 - It follows no link in place of `.worktrees` or of a session folder, and
   reads a session's manifest only up to 1 MiB and never through a link. It
   writes a session's manifest and `AGENTS.md` as new files put in place of

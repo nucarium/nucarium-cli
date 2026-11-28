@@ -933,6 +933,67 @@ fn without_a_seeds_folder_nothing_is_checked_out() {
     );
 }
 
+#[test]
+fn a_nucleus_whose_seeds_cannot_be_written_checks_out_where_its_config_says() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let config = f.home.join(".config").join("nucleate");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "checkouts = \".worktrees/.checkouts\"\n",
+    )
+    .unwrap();
+    let session = f.session_with_demo("s1");
+    // As a read-only mount of it has it.
+    let seeds = f.root.join(".seeds");
+    fs::set_permissions(&seeds, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let payload = format!(
+        r#"{{"name":"helper","cwd":"{}"}}"#,
+        session.join("demo").display()
+    );
+    let hook = f.with_stdin(&f.root, &["hook-create"], &payload);
+    let created = f.run(&f.root, &["create-session", "s2", "demo"]);
+    fs::set_permissions(&seeds, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        hook.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hook.stderr)
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(session
+        .join(".subworktrees")
+        .join("helper-demo")
+        .join("README.md")
+        .is_file());
+    assert!(f.session("s2").join("demo").join("README.md").is_file());
+    assert!(!seeds.join(".checkouts").exists());
+    let checkouts = f.root.join(".worktrees").join(".checkouts");
+    assert!(fs::read_dir(&checkouts).unwrap().next().is_none());
+}
+
+#[test]
+fn a_checkouts_folder_outside_the_nucleus_is_refused() {
+    let f = Fixture::new();
+    let config = f.home.join(".config").join("nucleate");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "checkouts = \"../elsewhere\"\n").unwrap();
+
+    let out = f.run(&f.root, &["create-session", "s1", "demo"]);
+
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("checkouts"), "{said}");
+    assert!(!f.session("s1").exists());
+    assert!(!f.root.parent().unwrap().join("elsewhere").exists());
+}
+
 /// Wait for `command` to finish, for a minute at most.
 fn finished_within_a_minute(mut command: Command, payload: &str) -> Output {
     let mut child = command

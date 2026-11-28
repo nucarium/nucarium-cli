@@ -924,6 +924,7 @@ fn facts_and_a_verdict_come_to_what_the_one_rule_says() {
         github_token_file: None,
         branch_prefix: "workspace".into(),
         github_api: github.url.clone(),
+        checkouts: nucleate::config::CHECKOUTS.into(),
     };
     let workspace = Workspace::new(config).asking_github_at(&github.url);
     let mut judged = 0;

@@ -49,12 +49,9 @@ const MAX_INCLUDE: u64 = 64 * 1024;
 const MAX_SEED: u64 = 64 * 1024 * 1024;
 /// The most of a worktree's `.git` file that is read: one line.
 const MAX_POINTER: u64 = 4096;
-/// Where in `.seeds` new worktrees are checked out: see [`Staging`].
-const CHECKOUTS: &str = ".checkouts";
-
 /// Beside a checkout's worktree in [`Staging`], the branch git made for it.
 const MADE_BRANCH: &str = ".branch";
-/// The most of `.checkouts` one sweep looks at.
+/// The most of the checkouts folder one sweep looks at.
 const MAX_CHECKOUTS: usize = 1024;
 /// The most of a repo's records of worktrees one sweep looks at.
 const MAX_RECORDS: usize = 10_000;
@@ -63,12 +60,15 @@ const MAX_RECORDS: usize = 10_000;
 /// each one taken from it before it was locked.
 const STAGING_TRIES: usize = 8;
 
-/// A folder of nucleate's own, `.seeds/.checkouts` in the nucleus, where
-/// git checks a worktree out before it is moved into a session. A sandboxed
-/// session cannot write `.seeds`, so nothing on the path git is given there
-/// can be swapped for a link. Each checkout has a folder of its own, under
-/// a name no one can guess, removed when done, and locked while in use, so
-/// that what a checkout stopped part way left is told apart and swept: see
+/// A folder of nucleate's own in the nucleus, `.seeds/.checkouts` unless
+/// the config names another, where git checks a worktree out before it is
+/// moved into a session. A sandboxed session cannot write `.seeds`, so
+/// nothing on the path git is given there can be swapped for a link. (In a
+/// container, where sessions run unsandboxed with every right nucleate has
+/// there, the config names one they can write: they gain nothing by it.)
+/// Each checkout has a folder of its own, under a name no one can guess,
+/// removed when done, and locked while in use, so that what a checkout
+/// stopped part way left is told apart and swept: see
 /// [`Workspace::sweep_checkouts`]. A session can open these folders, and so
 /// lock them too; no lock is ever waited for, and a folder locked before
 /// its checkout locked it is given up for another.
@@ -80,15 +80,11 @@ struct Staging {
 }
 
 impl Staging {
-    /// One in the nucleus whose seeds are at `seeds`, on the volume
-    /// `device` is, so that the worktree can be moved from it. An error,
-    /// saying why, where there is none: `.seeds` missing or a link, or on
-    /// another volume, or every folder made taken before it was locked.
-    fn new(seeds: &Path, device: u64) -> Result<Staging> {
-        let at = seeds.join(CHECKOUTS);
-        let above = paths::Dir::open(seeds, false)
-            .and_then(|seeds| seeds.at_or_make(CHECKOUTS, 0o700))
-            .with_context(|| format!("cannot check out in {}", at.display()))?;
+    /// One in the checkouts folder `above`, whose path is `at`, on the
+    /// volume `device` is, so that the worktree can be moved from it. An
+    /// error, saying why, where there is none: the folder on another volume,
+    /// or every folder made taken before it was locked.
+    fn new(above: paths::Dir, at: &Path, device: u64) -> Result<Staging> {
         if above.identity()?.0 != device {
             bail!(
                 "cannot check out in {}: it is on another volume than the sessions",
@@ -170,6 +166,8 @@ pub struct Workspace {
     repos_dir: PathBuf,
     sessions_dir: PathBuf,
     seeds_dir: PathBuf,
+    /// Where new worktrees are checked out: see [`Staging`].
+    checkouts_dir: PathBuf,
     /// Where GitHub's answers to "was this commit merged?" are remembered,
     /// for a caller that asks on a schedule.
     merges: Option<PathBuf>,
@@ -519,6 +517,7 @@ impl Workspace {
     pub fn new(config: Config) -> Self {
         let root = config.root.clone();
         let repos_dir = root.join(".repos");
+        let checkouts_dir = root.join(&config.checkouts);
         let git = git::Git::Guarded(
             git::Guarded::new(Some(repos_dir.clone()), git::Vetting::Enforce).quiet(),
         );
@@ -527,6 +526,7 @@ impl Workspace {
             repos_dir,
             sessions_dir: root.join(".worktrees"),
             seeds_dir: root.join(".seeds"),
+            checkouts_dir,
             merges: None,
             known_merged: None,
             protected: Vec::new(),
@@ -617,24 +617,41 @@ impl Workspace {
         })
     }
 
-    /// True for a worktree in a folder of `.seeds/.checkouts`: one being
+    /// True for a worktree in a folder of the checkouts folder: one being
     /// checked out, or left by a checkout stopped part way.
     fn staged(&self, path: &Path) -> bool {
-        let checkouts = Self::resolved(&self.seeds_dir.join(CHECKOUTS));
+        let checkouts = Self::resolved(&self.checkouts_dir);
         let resolved = Self::resolved(path);
         resolved != checkouts && resolved.starts_with(&checkouts)
     }
 
+    /// The checkouts folder, held open: reached from the nucleus's root a
+    /// folder at a time, never through a link. Its last part is made when
+    /// `make` and it is missing.
+    fn checkouts(&self, make: bool) -> std::io::Result<paths::Dir> {
+        let root = &self.config.root;
+        let above = self.checkouts_dir.parent().unwrap_or(root);
+        let last = self
+            .checkouts_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| std::io::Error::other("not a folder's name"))?;
+        let above = paths::Dir::beneath(root, above)?;
+        if make {
+            above.at_or_make(last, 0o700)
+        } else {
+            above.at(last)
+        }
+    }
+
     /// Remove what checkouts stopped before their worktree moved into a
-    /// session left in `.seeds/.checkouts`: a folder there that no running
+    /// session left in the checkouts folder: a folder there that no running
     /// checkout holds locked. Git's records of worktrees in it are unlocked,
     /// the folder goes, all of it, never through a link, each repo with such
     /// a record is pruned, and the branch git made is deleted. No lock is
     /// waited for: a folder someone else holds is left for a later sweep.
     fn sweep_checkouts(&self) {
-        let Ok(above) =
-            paths::Dir::open(&self.seeds_dir, false).and_then(|seeds| seeds.at(CHECKOUTS))
-        else {
+        let Ok(above) = self.checkouts(false) else {
             return;
         };
         let left: Vec<(String, paths::Dir)> = above
@@ -656,8 +673,8 @@ impl Workspace {
                 .map(|text| text.trim_end().to_string())
                 .filter(|branch| valid_branch(branch));
             let staged = [
-                self.seeds_dir.join(CHECKOUTS).join(&name),
-                Self::resolved(&self.seeds_dir.join(CHECKOUTS)).join(&name),
+                self.checkouts_dir.join(&name),
+                Self::resolved(&self.checkouts_dir).join(&name),
             ];
             let held: Vec<&Available> = repos
                 .iter()
@@ -2167,7 +2184,12 @@ impl Workspace {
         let checked_out = made
             .identity()
             .map_err(anyhow::Error::from)
-            .and_then(|(device, _)| Staging::new(&self.seeds_dir, device))
+            .and_then(|(device, _)| {
+                let above = self.checkouts(true).with_context(|| {
+                    format!("cannot check out in {}", self.checkouts_dir.display())
+                })?;
+                Staging::new(above, &self.checkouts_dir, device)
+            })
             .and_then(|staging| {
                 self.check_out_staged(&staging, bare, into, name, path, before, after, ready)
             });
@@ -2361,9 +2383,9 @@ impl Workspace {
 mod tests {
     use super::{
         read_merges, remember_merge, valid_branch, valid_name, Asked, Manifest, RepoInfo, Unsaved,
-        Workspace, AGENTS, CHECKOUTS, MADE_BRANCH, MANIFEST,
+        Workspace, AGENTS, MADE_BRANCH, MANIFEST,
     };
-    use crate::config::Config;
+    use crate::config::{Config, CHECKOUTS};
     use crate::paths;
     use std::collections::BTreeMap;
     use std::fs;
@@ -2376,6 +2398,7 @@ mod tests {
             github_token_file: None,
             branch_prefix: "workspace".to_string(),
             github_api: crate::github::API_URL.to_string(),
+            checkouts: CHECKOUTS.into(),
         })
     }
 
@@ -2557,7 +2580,7 @@ mod tests {
         let (_, in_demo) = clone("demo.git");
         let (other, in_other) = clone("other.git");
         // A checkout of demo stopped before the move.
-        let dead = root.join(".seeds").join(CHECKOUTS).join(".checkout.dead");
+        let dead = root.join(CHECKOUTS).join(".checkout.dead");
         fs::create_dir_all(&dead).unwrap();
         let left = dead.join("helper-demo");
         git(&[
@@ -2626,7 +2649,7 @@ mod tests {
         let in_bare = format!("--git-dir={}", bare.display());
         // A local path is no remote Nucarium allows.
         git(&[&in_bare, "remote", "remove", "origin"]);
-        let checkouts = root.join(".seeds").join(CHECKOUTS);
+        let checkouts = root.join(CHECKOUTS);
 
         // A checkout stopped after git made its worktree, before the move.
         let dead = checkouts.join(".checkout.dead");

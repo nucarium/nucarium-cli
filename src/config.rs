@@ -18,13 +18,41 @@ pub struct Config {
     /// The GitHub API to ask. GitHub's own, unless a stand-in on this machine
     /// is named for a test.
     pub github_api: String,
+    /// Where in the nucleus a new worktree is checked out before it moves
+    /// into its session, from the nucleus's root: [`CHECKOUTS`] unless the
+    /// config file says otherwise.
+    pub checkouts: PathBuf,
 }
+
+/// Where a new worktree is checked out, unless the config file says
+/// otherwise: a folder sessions cannot write where they run sandboxed.
+pub const CHECKOUTS: &str = ".seeds/.checkouts";
 
 #[derive(Debug, Default, Deserialize)]
 struct FileConfig {
     root: Option<PathBuf>,
     github_token_file: Option<PathBuf>,
     branch_prefix: Option<String>,
+    checkouts: Option<PathBuf>,
+}
+
+/// The config file's `checkouts`, or [`CHECKOUTS`]: a folder in the
+/// nucleus, named from its root without `..`.
+fn checkouts_of(value: Option<PathBuf>) -> Result<PathBuf> {
+    let Some(path) = value else {
+        return Ok(PathBuf::from(CHECKOUTS));
+    };
+    let plain = path.components().next().is_some()
+        && path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+    if !plain {
+        bail!(
+            "checkouts must name a folder in the nucleus from its root, without `..`: {}",
+            path.display()
+        );
+    }
+    Ok(path)
 }
 
 /// The config file: `NUCLEATE_CONFIG`, or `~/.config/nucleate/config.toml`.
@@ -85,6 +113,7 @@ pub fn load(cli_root: Option<PathBuf>) -> Result<Config> {
             .branch_prefix
             .unwrap_or_else(|| "workspace".to_string()),
         github_api: crate::github::api_url(),
+        checkouts: checkouts_of(file.checkouts)?,
     })
 }
 
@@ -105,6 +134,9 @@ pub fn for_root(
             .or(file.branch_prefix)
             .unwrap_or_else(|| "workspace".to_string()),
         github_api: crate::github::api_url(),
+        // One the file names wrongly: nucleate refuses it, and nothing is
+        // checked out there to be swept.
+        checkouts: checkouts_of(file.checkouts).unwrap_or_else(|_| PathBuf::from(CHECKOUTS)),
     }
 }
 
