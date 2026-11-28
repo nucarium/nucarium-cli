@@ -663,6 +663,13 @@ impl Dir {
 
     /// The names of at most `limit` entries, `.` and `..` aside.
     pub fn names(&self, limit: usize) -> Vec<String> {
+        self.names_where(limit, |_| true)
+    }
+
+    /// The names of at most `limit` entries that `keep` takes, `.` and `..`
+    /// aside. Entries it does not take are passed over and not counted, so
+    /// any number of them cannot hide the ones it takes.
+    pub fn names_where(&self, limit: usize, keep: impl Fn(&str) -> bool) -> Vec<String> {
         let mut names = Vec::new();
         // A descriptor of its own for the listing, which closes it.
         // SAFETY: `fcntl` duplicates a descriptor this folder owns.
@@ -688,7 +695,7 @@ impl Dir {
                 }
                 let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr());
                 let name = name.to_string_lossy();
-                if name != "." && name != ".." {
+                if name != "." && name != ".." && keep(&name) {
                     names.push(name.into_owned());
                 }
             }

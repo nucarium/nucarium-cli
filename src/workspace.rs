@@ -57,7 +57,7 @@ const CHECKOUT: &str = "checkout";
 /// Why git's record of a checked-out worktree is locked while the worktree
 /// moves into its session.
 const MOVING: &str = "moving into its session\n";
-/// The most of the checkouts folder one sweep looks at.
+/// The most stale checkouts one sweep removes.
 const MAX_CHECKOUTS: usize = 1024;
 /// The most of a repo's records of worktrees one sweep looks at.
 const MAX_RECORDS: usize = 10_000;
@@ -676,9 +676,10 @@ impl Workspace {
             return;
         };
         let left: Vec<(String, paths::Dir)> = above
-            .names(MAX_CHECKOUTS)
+            .names_where(MAX_CHECKOUTS, |name| {
+                paths::is_temporary_name(name, CHECKOUT)
+            })
             .into_iter()
-            .filter(|name| paths::is_temporary_name(name, CHECKOUT))
             .filter_map(|name| {
                 let dir = above.at(&name).ok()?;
                 dir.lock(true, false).ok()?.then_some((name, dir))
@@ -2960,6 +2961,32 @@ mod tests {
 
         assert_eq!(fs::read_to_string(seed.join(".env")).unwrap(), "KEY=1\n");
         assert!(flat.is_dir());
+    }
+
+    #[test]
+    fn other_folders_in_the_checkouts_folder_hide_no_stale_checkout_from_a_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        nucleus(&root);
+        let checkouts = root.join(".worktrees").join(".checkouts");
+        for n in 0..3000 {
+            fs::create_dir_all(checkouts.join(format!("other{n}"))).unwrap();
+        }
+        let left: Vec<PathBuf> = (0..5)
+            .map(|_| checkouts.join(paths::temporary_name("checkout")))
+            .collect();
+        for folder in &left {
+            fs::create_dir_all(folder).unwrap();
+        }
+
+        checking_out_in(&root, ".worktrees/.checkouts")
+            .prune_worktrees()
+            .unwrap();
+
+        let still: Vec<&PathBuf> = left.iter().filter(|folder| folder.exists()).collect();
+        assert!(still.is_empty(), "left after one sweep: {still:?}");
+        assert!(checkouts.join("other0").is_dir());
+        assert!(checkouts.join("other2999").is_dir());
     }
 
     #[test]
