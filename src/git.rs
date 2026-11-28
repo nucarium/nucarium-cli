@@ -853,7 +853,8 @@ pub struct Guarded {
     /// repositories git runs in there.
     remotes: Option<remotes::Remotes>,
     /// For the daemon, the proxy its config names, if any: git then goes
-    /// through that one, and never through one the environment names.
+    /// through that one, and never through one the environment or the
+    /// user's own config names.
     /// Nothing for `nucleate`, where git takes the environment's. Boxed,
     /// as most callers have none.
     proxy: Option<Box<Option<String>>>,
@@ -1063,8 +1064,15 @@ impl Guarded {
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", ":")
             .env(NO_PROMPT.0, NO_PROMPT.1);
-        if let Some(Some(proxy)) = self.proxy.as_deref() {
-            command.arg("-c").arg(format!("http.proxy={proxy}"));
+        // Given in the environment, which only this user can read, and not
+        // on the command line, which every process can: a proxy's address
+        // can hold a password. Empty, git uses no proxy, whatever the user's
+        // own config names.
+        if let Some(proxy) = self.proxy.as_deref() {
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.proxy")
+                .env("GIT_CONFIG_VALUE_0", proxy.as_deref().unwrap_or_default());
         }
         command
     }
@@ -2045,6 +2053,40 @@ mod tests {
         // nucleate takes the environment's.
         ask(Guarded::new(None, Vetting::Enforce));
         assert_eq!(through_environment.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn the_proxys_password_is_on_no_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("web.git");
+        Git::Plain.init_bare(&repo).unwrap();
+        let secret = "s3cret-proxy-pass";
+        let named = format!("http://user:{secret}@127.0.0.1:9/");
+        let mut guarded = Guarded::new(None, Vetting::Enforce)
+            .quiet()
+            .through_proxy(Some(&named));
+        guarded.global = PathBuf::from("/dev/null");
+        let mut command = guarded
+            .prepare(&repo, true, &["config", "--get", "http.proxy"], None)
+            .unwrap();
+        assert!(!command
+            .get_args()
+            .any(|arg| arg.to_string_lossy().contains(secret)));
+        // Git still goes through it.
+        let out = command.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), named);
+
+        // With none named, one in the user's own config is not used.
+        let global = dir.path().join("gitconfig");
+        std::fs::write(&global, "[http]\n\tproxy = http://127.0.0.1:9/\n").unwrap();
+        let mut guarded = Guarded::new(None, Vetting::Enforce)
+            .quiet()
+            .through_proxy(None);
+        guarded.global = global;
+        let said = Git::Guarded(guarded)
+            .bare(&repo, &["config", "--get", "http.proxy"])
+            .unwrap_or_default();
+        assert_eq!(said, "");
     }
 
     #[test]
