@@ -260,6 +260,17 @@ fn push_pushes_the_branch_and_says_so_once() {
         git(&rig.upstream, &["rev-parse", "workspace/fix-login"]),
         git(&worktree, &["rev-parse", "HEAD"])
     );
+    // The branch tracks what it was pushed to, on `origin`, and the repo
+    // names no other remote.
+    assert_eq!(
+        git(&worktree, &["rev-parse", "--abbrev-ref", "@{u}"]),
+        "origin/workspace/fix-login"
+    );
+    assert_eq!(
+        git(&worktree, &["rev-parse", "origin/workspace/fix-login"]),
+        git(&worktree, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(git(&worktree, &["remote"]), "origin");
     beats.beat();
     beats.beat();
     let carried = results(&mock);

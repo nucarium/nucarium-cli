@@ -16,6 +16,7 @@
 //! their owner folders by [`Workspace::move_to_owner_folders`].
 
 use crate::config::Config;
+use crate::repos::transfer;
 use crate::{git, github, paths};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -750,7 +751,17 @@ impl Workspace {
                     ],
                 )
             })
-            .and_then(|_| self.git.bare(&bare, &["fetch", "-q", "origin"]));
+            .and_then(|_| self.git.keep_remote(&bare, url))
+            .and_then(|_| {
+                let fetch = [
+                    "fetch",
+                    "-q",
+                    "--no-write-fetch-head",
+                    url,
+                    transfer::BRANCHES,
+                ];
+                self.git.bare(&bare, &fetch)
+            });
         if let Err(error) = fetched {
             let _ = fs::remove_dir_all(&bare);
             // Only if it is empty: another repo may be arriving in it.
@@ -758,9 +769,7 @@ impl Workspace {
             return Err(error);
         }
         // An empty remote has no head to record; sessions then start from "main".
-        let _ = self
-            .git
-            .try_bare(&bare, &["remote", "set-head", "origin", "--auto"]);
+        transfer::set_head(&self.git, &bare, &git::Remote::At(url.to_string()));
         let head = format!("refs/heads/{}", self.default_branch(&bare));
         let _ = self.git.try_bare(&bare, &["symbolic-ref", "HEAD", &head]);
         let owner = owner_dir
@@ -803,12 +812,7 @@ impl Workspace {
                 }));
                 continue;
             }
-            let fetched = self
-                .git
-                .try_bare(&item.bare, &["fetch", "-q", "--prune", "origin"])?;
-            let _ = self
-                .git
-                .try_bare(&item.bare, &["remote", "set-head", "origin", "--auto"]);
+            let fetched = transfer::fetch_all(&self.git, &item.bare, transfer::LIMIT)?;
             let mut entry = json!({ "repo": item.repo, "ok": fetched.ok });
             if !fetched.ok {
                 entry["error"] = json!(fetched.stderr);
@@ -1091,13 +1095,13 @@ impl Workspace {
         }
         let default = self.default_branch(&item.bare);
         let refspec = |b: &str| format!("+refs/heads/{b}:refs/remotes/origin/{b}");
-        self.git
-            .bare(&item.bare, &["fetch", "-q", "origin", &refspec(&default)])?;
+        let fetched = transfer::fetch_one(&self.git, &item.bare, &refspec(&default))?;
+        if !fetched.ok {
+            bail!("git fetch of {} failed: {}", item.repo, fetched.stderr);
+        }
         // Also fetch the requested branch, so one pushed from elsewhere is
         // resumed rather than silently recreated from the default branch.
-        let _ = self
-            .git
-            .try_bare(&item.bare, &["fetch", "-q", "origin", &refspec(&branch)]);
+        let _ = transfer::fetch_one(&self.git, &item.bare, &refspec(&branch));
 
         let has = |reference: String| -> Result<bool> {
             Ok(self

@@ -294,7 +294,8 @@ fn a_worktree_whose_common_folder_pointer_is_a_link_is_refused_and_not_read() {
     fs::copy(&commondir, &outside).unwrap();
     fs::remove_file(&commondir).unwrap();
     std::os::unix::fs::symlink(&outside, &commondir).unwrap();
-    assert_refused_worktree(&rig, &marker, "pointer", outside.to_str().unwrap());
+    // A link anywhere in the repo's git data refuses the whole repo.
+    assert_refused(&rig, &marker, "pointer", outside.to_str().unwrap());
 }
 
 /// As [`assert_refused`], for a repo whose own config is clean and one of

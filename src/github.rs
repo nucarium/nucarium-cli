@@ -49,9 +49,35 @@ pub fn git_origin(api: &str) -> String {
 }
 
 /// Extract `(owner, repo)` from a GitHub remote URL, or `None` for any other remote.
+/// GitHub's is the address's host, `github.com`, and nothing else: not a
+/// part of its path, and not a part of another host's name.
 pub fn slug(url: &str) -> Option<(String, String)> {
-    let rest = url.split("github.com").nth(1)?;
-    let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('/'))?;
+    let rest = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+                return None;
+            }
+            let (authority, path) = rest.split_once('/')?;
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            let (host, port) = host.split_once(':').unwrap_or((host, ""));
+            if !host.eq_ignore_ascii_case("github.com") || !port.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            path
+        }
+        // `[user@]github.com:owner/repo`, as git reads an ssh address.
+        None => {
+            let (host, path) = url.split_once(':')?;
+            let host = host.split_once('@').map_or(host, |(_, host)| host);
+            if !host.eq_ignore_ascii_case("github.com") {
+                return None;
+            }
+            path
+        }
+    };
     let rest = rest.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
     let (owner, repo) = rest.split_once('/')?;
@@ -325,6 +351,31 @@ mod tests {
         assert_eq!(slug("/srv/git/demo.git"), None);
         assert_eq!(slug("https://example.com/octo/demo.git"), None);
         assert_eq!(slug("https://github.com/octo"), None);
+    }
+
+    #[test]
+    fn github_is_only_ever_the_host() {
+        for url in [
+            "https://evil.example/github.com/octo/demo.git",
+            "https://github.com.evil.example/octo/demo.git",
+            "https://evilgithub.com/octo/demo.git",
+            "https://github.com@evil.example/octo/demo.git",
+            "ssh://git@evil.example/github.com/octo/demo.git",
+            "git@evil.example:github.com/octo/demo.git",
+            "evil.example:github.com:octo/demo.git",
+            "/srv/github.com/octo/demo.git",
+            "file:///srv/github.com/octo/demo.git",
+            "https://github.com:evil/octo/demo.git",
+        ] {
+            assert_eq!(slug(url), None, "{url}");
+        }
+        let want = Some(("octo".to_string(), "demo".to_string()));
+        assert_eq!(
+            slug("https://x-access-token@github.com/octo/demo.git"),
+            want
+        );
+        assert_eq!(slug("https://GitHub.com/octo/demo.git"), want);
+        assert_eq!(slug("ssh://git@github.com:22/octo/demo.git"), want);
     }
 
     #[test]
