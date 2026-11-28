@@ -354,9 +354,11 @@ signed in. Signing in again for another account drops every event still
 waiting to be sent: what was recorded for one account never reaches another.
 
 `nucleated` reads its config file only while it is this user's or root's and
-no one else can write it. Until then it keeps the config it had, or does not
-start. No request leaves the box through a proxy unless the config's `proxy`
-names one: `HTTPS_PROXY` and its kin are not read.
+no one else can write it; its group may only when that group is the user's
+own, with no one else in it. Until then it keeps the config it had, or does
+not start. `nucleated init` writes it mode 600. No request `nucleated` makes
+to Watch, GitHub or `[notify]` goes through a proxy unless the config's
+`proxy` names one: `HTTPS_PROXY` and its kin are not read for them.
 
 ## nucleated
 
