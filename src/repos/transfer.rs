@@ -258,9 +258,21 @@ pub fn push(git: &Git, worktree: &Path, args: &[&str], within: Option<Duration>)
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
+    // Given as its push address too, which `pushInsteadOf` does not
+    // rewrite: where it leads is then where a fetch of it leads, which
+    // [`Git::remote_of_tree`] has checked.
     let url_setting = format!("remote.{name}.url={url}");
+    let push_setting = format!("remote.{name}.pushurl={url}");
     let fetch_setting = format!("remote.{name}.fetch={BRANCHES}");
-    let mut all = vec!["-c", &url_setting, "-c", &fetch_setting, "push"];
+    let mut all = vec![
+        "-c",
+        &url_setting,
+        "-c",
+        &push_setting,
+        "-c",
+        &fetch_setting,
+        "push",
+    ];
     let mut upstream = false;
     let mut named = false;
     let mut refspecs = Vec::new();

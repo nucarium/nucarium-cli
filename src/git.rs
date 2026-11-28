@@ -397,9 +397,29 @@ const CONFIG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The most of a worktree's `.git` file or a `commondir` that is read.
 const MAX_POINTER: u64 = 4096;
 
+/// The settings `git lfs install` writes for its filter, each with the one
+/// value it writes. A filter is a program git runs on every file it checks
+/// out or adds, so `filter.*` is taken with these values and no others.
+const GIT_LFS: [(&str, &str); 4] = [
+    ("clean", "git-lfs clean -- %f"),
+    ("smudge", "git-lfs smudge -- %f"),
+    ("process", "git-lfs filter-process"),
+    ("required", "true"),
+];
+
 /// True when one entry of a repository's config, as `git config --list`
 /// prints it, is on the allowlist.
 pub fn allowed(key: &str, value: Option<&str>) -> bool {
+    // Its subsection as written: git tells filters apart by case.
+    if let Some(name) = key
+        .split_once('.')
+        .filter(|(section, _)| section.eq_ignore_ascii_case("filter"))
+        .and_then(|(_, rest)| rest.strip_prefix("lfs."))
+    {
+        return GIT_LFS
+            .iter()
+            .any(|&(setting, wanted)| name.eq_ignore_ascii_case(setting) && value == Some(wanted));
+    }
     let key = key.to_ascii_lowercase();
     let Some((section, rest)) = key.split_once('.') else {
         return false;
@@ -1344,14 +1364,6 @@ impl Guarded {
         args: &[&str],
         index: Option<&OsStr>,
     ) -> Result<Command> {
-        let mut command = self.command();
-        command.args(OVERRIDES);
-        if self.stopped_with_caller {
-            // A gc or maintenance git starts on its own after a fetch runs
-            // detached, outside what is stopped with the caller: here it
-            // runs in the call, and is stopped with it.
-            command.args(IN_THE_CALL);
-        }
         // The first word that is neither an option nor the value of a `-c`.
         let named = args
             .iter()
@@ -1360,27 +1372,9 @@ impl Guarded {
         let command_name = named.map(|(_, arg)| arg);
         let submodules = command_name.is_some_and(|name| ENTER_SUBMODULES.contains(name));
         let vetted = self.vet(dir, bare, submodules, index);
-        command.args(self.pins(vetted.as_ref().ok()).iter());
-        if let Some(github) = &self.github {
-            command.args(github.args());
-        }
+        let mut command = self.based(vetted.as_ref().ok());
         match vetted {
-            Ok(pinned) => {
-                // Pinned, so that a pointer changed after the check is not
-                // followed: git takes both folders from here. A repository
-                // that is its own common folder is given none, which git
-                // would read as a linked worktree's.
-                if pinned.common != pinned.git_dir {
-                    command.env("GIT_COMMON_DIR", &pinned.common);
-                }
-                if !bare {
-                    command.arg("-C").arg(dir);
-                }
-                command.arg("--git-dir").arg(&pinned.git_dir);
-                if !bare {
-                    command.arg("--work-tree").arg(dir);
-                }
-            }
+            Ok(pinned) => Self::locate(&mut command, dir, bare, &pinned),
             Err(refused) if self.vetting == Vetting::Enforce => return Err(refused.into()),
             Err(_) => {
                 command.arg(if bare { "--git-dir" } else { "-C" }).arg(dir);
@@ -1398,6 +1392,70 @@ impl Guarded {
             _ => command.args(args),
         };
         Ok(command)
+    }
+}
+
+impl Guarded {
+    /// Git with the settings every call is given, those of the user's own
+    /// config pinned for the repository a call runs in, if it passed.
+    fn based(&self, pinned: Option<&Pinned>) -> Command {
+        let mut command = self.command();
+        command.args(OVERRIDES);
+        if self.stopped_with_caller {
+            // A gc or maintenance git starts on its own after a fetch runs
+            // detached, outside what is stopped with the caller: here it
+            // runs in the call, and is stopped with it.
+            command.args(IN_THE_CALL);
+        }
+        command.args(self.pins(pinned).iter());
+        if let Some(github) = &self.github {
+            command.args(github.args());
+        }
+        command
+    }
+
+    /// Run `command` in the repository at `dir` as it was checked.
+    fn locate(command: &mut Command, dir: &Path, bare: bool, pinned: &Pinned) {
+        // Pinned, so that a pointer changed after the check is not
+        // followed: git takes both folders from here. A repository that is
+        // its own common folder is given none, which git would read as a
+        // linked worktree's.
+        if pinned.common != pinned.git_dir {
+            command.env("GIT_COMMON_DIR", &pinned.common);
+        }
+        if !bare {
+            command.arg("-C").arg(dir);
+        }
+        command.arg("--git-dir").arg(&pinned.git_dir);
+        if !bare {
+            command.arg("--work-tree").arg(dir);
+        }
+    }
+
+    /// Where git takes `url` to from the repository at `dir`, and where it
+    /// takes it to from no repository, with the user's own config alone:
+    /// `url.*.insteadOf` rewrites an address, and a remote named as the
+    /// address is in its place. A push is given the address as its push
+    /// address as well, which `pushInsteadOf` does not rewrite.
+    fn leads_to(&self, dir: &Path, bare: bool, pinned: &Pinned, url: &str) -> Result<()> {
+        let args = ["ls-remote", "--get-url", url];
+        let mut here = self.based(Some(pinned));
+        Self::locate(&mut here, dir, bare, pinned);
+        here.args(args);
+        let here = self.collect(&mut here)?;
+        if here.ok && here.stdout == url {
+            return Ok(());
+        }
+        let mut anywhere = self.based(None);
+        anywhere.current_dir("/").args(args);
+        let anywhere = self.collect(&mut anywhere)?;
+        if !(here.ok && anywhere.ok && here.stdout == anywhere.stdout) {
+            bail!(
+                "{}'s git config changes where its remote is",
+                short_name(dir)
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1501,6 +1559,7 @@ impl Guarded {
         if !remote_address(&url) || ssh_resolves_here(&url) {
             bail!("{} has no remote that can be used", short_name(dir));
         }
+        self.leads_to(dir, bare, &pinned, &url)?;
         Ok(Remote::At(url))
     }
 }
@@ -2142,6 +2201,33 @@ mod tests {
     }
 
     #[test]
+    fn git_lfs_is_allowed_only_as_it_sets_itself_up() {
+        for (key, value) in [
+            ("filter.lfs.clean", "git-lfs clean -- %f"),
+            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("filter.lfs.required", "true"),
+        ] {
+            assert!(allowed(key, Some(value)), "{key} = {value}");
+        }
+        for (key, value) in [
+            (
+                "filter.lfs.clean",
+                Some("git-lfs clean -- %f; touch /tmp/x"),
+            ),
+            ("filter.lfs.smudge", Some("/tmp/git-lfs smudge -- %f")),
+            ("filter.lfs.process", Some("sh")),
+            ("filter.lfs.process", None),
+            ("filter.lfs.required", Some("false")),
+            ("filter.lfs.other", Some("git-lfs filter-process")),
+            ("filter.other.process", Some("git-lfs filter-process")),
+            ("filter.lfs.x.process", Some("git-lfs filter-process")),
+        ] {
+            assert!(!allowed(key, value), "{key} = {value:?}");
+        }
+    }
+
+    #[test]
     fn a_key_that_can_name_a_program_or_another_file_is_refused() {
         for (key, value) in [
             ("core.fsmonitor", Some("/tmp/x")),
@@ -2151,7 +2237,17 @@ mod tests {
             ("core.worktree", Some("/elsewhere")),
             ("core.attributesfile", Some("/tmp/a")),
             ("filter.lfs.clean", Some("/tmp/x")),
+            ("filter.x.smudge", Some("/tmp/x")),
             ("diff.any.textconv", Some("/tmp/x")),
+            ("diff.any.command", Some("/tmp/x")),
+            ("merge.any.driver", Some("/tmp/x")),
+            ("http.proxy", Some("http://elsewhere:3128")),
+            ("http.https://github.com/.extraheader", Some("X: y")),
+            ("http.sslcainfo", Some("/tmp/ca")),
+            (
+                "url.ssh://elsewhere/.pushinsteadof",
+                Some("https://github.com/"),
+            ),
             ("include.path", Some("/tmp/more")),
             ("includeif.gitdir:/.path", Some("/tmp/more")),
             ("remote.origin.uploadpack", Some("/tmp/x")),
@@ -2385,6 +2481,99 @@ mod tests {
             guarded
         };
         (bare, guarded)
+    }
+
+    /// As [`nucleus`], with its remotes kept in `root`'s `remotes` and
+    /// `kept` kept for the repo, and the user's own config `global`.
+    fn kept_at(root: &Path, url: &str, kept: &str, global: &Path) -> (PathBuf, Git) {
+        let (bare, guarded) = nucleus(root, url);
+        let mut guarded = guarded(Vetting::Enforce);
+        guarded.remotes = Some(super::remotes::Remotes::at(root.join("remotes")));
+        guarded.global = global.to_path_buf();
+        let git = Git::Guarded(guarded);
+        git.keep_remote(&bare, kept).unwrap();
+        (bare, git)
+    }
+
+    #[test]
+    fn a_fetch_goes_nowhere_but_where_the_kept_address_leads() {
+        use crate::repos::transfer;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let served = upstream(&root.join("served"));
+        let url = serves(&served);
+        // A remote whose name is the kept address, which git reads in its
+        // place: one the check takes.
+        let kept = "git@192.0.2.1:web.git";
+        let (bare, git) = kept_at(&root, &url, kept, Path::new("/dev/null"));
+        plain_git(&bare, &["config", &format!("remote.{kept}.url"), &url]);
+        assert!(git.vet_bare(&bare).is_none());
+        let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
+        assert!(!fetched.ok);
+        assert!(
+            fetched.stderr.contains("changes where its remote is"),
+            "{}",
+            fetched.stderr
+        );
+
+        // The user's own config may send it elsewhere.
+        let other = tempfile::tempdir().unwrap();
+        let root = other.path().canonicalize().unwrap();
+        let url = serves(&upstream(&root.join("served")));
+        let global = root.join("gitconfig");
+        let prefix = url.trim_end_matches("octo/web.git");
+        std::fs::write(
+            &global,
+            format!("[url \"{prefix}\"]\n\tinsteadOf = https://git.example/\n"),
+        )
+        .unwrap();
+        let (bare, git) = kept_at(&root, &url, "https://git.example/octo/web.git", &global);
+        let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
+        assert!(fetched.ok, "{}", fetched.stderr);
+    }
+
+    #[test]
+    fn a_push_goes_to_the_kept_address_whatever_rewrites_a_push() {
+        use crate::repos::transfer;
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // Where the kept address leads, and somewhere else.
+        let (target, to_target) = counting_proxy();
+        let (elsewhere, to_elsewhere) = counting_proxy();
+        let kept = "https://git.example/octo/web.git";
+        let global = root.join("gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[url \"{target}/\"]\n\tinsteadOf = https://git.example/\n\
+                 [url \"{elsewhere}/\"]\n\tpushInsteadOf = https://git.example/\n"
+            ),
+        )
+        .unwrap();
+        let (bare, git) = kept_at(&root, kept, kept, &global);
+        let worktree = root.join(".worktrees").join("s1").join("web");
+        plain_git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "work",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let pushed = transfer::push(
+            &git,
+            &worktree,
+            &["-q", "origin", "HEAD:refs/heads/x"],
+            None,
+        )
+        .unwrap();
+        assert!(!pushed.ok);
+        assert_eq!(to_elsewhere.load(SeqCst), 0, "{}", pushed.stderr);
+        assert!(to_target.load(SeqCst) > 0, "{}", pushed.stderr);
     }
 
     #[test]
