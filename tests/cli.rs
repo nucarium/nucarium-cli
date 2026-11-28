@@ -717,6 +717,33 @@ fn the_create_hook_inside_a_session_checks_out_a_sibling_at_the_sessions_commit(
 }
 
 #[test]
+fn the_create_hook_inside_a_session_never_checks_out_outside_it() {
+    let f = Fixture::new();
+    let checkout = f.session_with_demo("s1").join("demo");
+    let outside = f.home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    // A name that climbs out of `.subworktrees`.
+    let payload = format!(
+        r#"{{"name":"../../../../home/outside/x","cwd":"{}"}}"#,
+        checkout.display()
+    );
+    let out = f.with_stdin(&f.root, &["hook-create"], &payload);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+
+    // `.subworktrees` made a link to a folder outside the session.
+    std::os::unix::fs::symlink(&outside, f.session("s1").join(".subworktrees")).unwrap();
+    let payload = format!(r#"{{"name":"helper","cwd":"{}"}}"#, checkout.display());
+    let out = f.with_stdin(&f.root, &["hook-create"], &payload);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+
+    assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    assert_eq!(f.git(&f.bare(), &["branch", "--list", "workspace/helper"]), "");
+}
+
+#[test]
 fn the_remove_hook_leaves_a_session_with_unsaved_work() {
     let f = Fixture::new();
     let session = f.session_with_demo("s1");

@@ -1870,12 +1870,45 @@ impl Workspace {
             .ok_or_else(|| anyhow!("not inside a repo of the session: {}", start.display()))
     }
 
+    /// Make the empty folder a subagent's worktree goes in, in the session
+    /// `held`: `.subworktrees` made if it is not there, and refused if it is a
+    /// link or anything but a folder. An empty folder already there is used,
+    /// as git would. Returns the folder's device and inode.
+    fn make_subworktree(held: &paths::Dir, folder: &str) -> Result<(u64, u64)> {
+        let subs = held
+            .at_or_make(SUBWORKTREES, 0o777)
+            .with_context(|| format!("{SUBWORKTREES} is not a folder of the session"))?;
+        match subs.make_dir(folder, 0o777) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error).with_context(|| format!("making {SUBWORKTREES}/{folder}"))
+            }
+            _ => {}
+        }
+        let made = subs
+            .at(folder)
+            .with_context(|| format!("{SUBWORKTREES}/{folder} is not a folder"))?;
+        if !made.names(1).is_empty() {
+            bail!("{SUBWORKTREES}/{folder} already exists");
+        }
+        Ok(made.identity()?)
+    }
+
+    /// Whether `path`, followed as git follows it, is the folder `identity`.
+    fn is_folder(path: &Path, identity: (u64, u64)) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == identity)
+    }
+
     /// `WorktreeCreate`: make the folder and return its path (the only thing printed).
     pub fn hook_create(&self, defaults: &[String]) -> Result<PathBuf> {
         let payload = Self::read_payload()?;
         let name = payload["name"]
             .as_str()
             .ok_or_else(|| anyhow!("hook payload has no name"))?;
+        // It names a folder and a branch.
+        if !valid_name(name) {
+            bail!("invalid worktree name: {name:?}");
+        }
         let cwd = match payload["cwd"].as_str() {
             Some(cwd) => PathBuf::from(cwd),
             None => std::env::current_dir()?,
@@ -1890,6 +1923,9 @@ impl Workspace {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
+            if !valid_name(&leaf) {
+                bail!("not inside a repo of the session: {}", cwd.display());
+            }
             let common = self.git.tree(
                 &top,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1898,14 +1934,24 @@ impl Workspace {
             // names a branch that does not exist, and in any other a branch
             // the session is not on.
             let start = self.git.tree(&top, &["rev-parse", "HEAD"])?;
-            let target = root.join(SUBWORKTREES).join(format!("{name}-{leaf}"));
-            fs::create_dir_all(target.parent().unwrap_or(&root))?;
+            let folder = format!("{name}-{leaf}");
+            let made = Self::make_subworktree(&self.hold_session(&root)?, &folder)?;
+            let target = root.join(SUBWORKTREES).join(&folder);
             let branch = format!("{}/{name}", self.config.branch_prefix);
             let target_arg = target.to_string_lossy().to_string();
             self.git.bare(
                 Path::new(&common),
                 &["worktree", "add", "-b", &branch, &target_arg, &start],
             )?;
+            // Git was given a path, and went by it: the checkout must be in
+            // the folder made for it, not one a link swapped in since leads to.
+            if !Self::is_folder(&target, made) {
+                let _ = self.git.try_bare(
+                    Path::new(&common),
+                    &["worktree", "remove", "--force", &target_arg],
+                );
+                bail!("the worktree did not land inside the session");
+            }
             return Ok(target);
         }
         self.create_session(name, defaults)
