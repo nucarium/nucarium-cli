@@ -193,9 +193,10 @@ pub struct Settings {
     /// and sent to Watch. Off unless the config turns it on: no name is then
     /// read, kept or sent.
     pub session_names: bool,
-    /// The proxy every request leaving the box goes through: Watch, the
-    /// notify address, the plan usage endpoint. None unless the config names
-    /// one; a proxy in the environment is never used.
+    /// The proxy every request the daemon makes goes through: Watch,
+    /// GitHub, the notify address, the plan usage endpoint, and git's
+    /// fetches and pushes over https. None unless the config names one; a
+    /// proxy in the environment is never used.
     pub proxy: Option<String>,
 }
 

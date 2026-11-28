@@ -361,6 +361,16 @@ fn pinned_settings(listed: &str) -> Vec<OsString> {
     settings
 }
 
+/// True for a variable of the environment that names a proxy, or the
+/// places to reach without one.
+fn names_a_proxy(name: &OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy"
+    )
+}
+
 /// True for a variable of the caller's environment git is given.
 fn kept(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
@@ -842,6 +852,11 @@ pub struct Guarded {
     /// whatever its config says. Nothing inside a container, whose
     /// repositories git runs in there.
     remotes: Option<remotes::Remotes>,
+    /// For the daemon, the proxy its config names, if any: git then goes
+    /// through that one, and never through one the environment names.
+    /// Nothing for `nucleate`, where git takes the environment's. Boxed,
+    /// as most callers have none.
+    proxy: Option<Box<Option<String>>>,
 }
 
 /// The pins read so far, by the git folder they were read for.
@@ -947,6 +962,7 @@ impl Guarded {
             environment: std::env::vars_os().collect(),
             pins: Default::default(),
             remotes: kept_remotes(),
+            proxy: None,
         }
     }
 
@@ -954,6 +970,14 @@ impl Guarded {
     /// place of where the config file this program was started with is.
     pub fn keeping_remotes_in(mut self, dir: PathBuf) -> Guarded {
         self.remotes = Some(remotes::Remotes::at(dir));
+        self
+    }
+
+    /// Go through `proxy`, the one the daemon's config names, and through
+    /// none when it names none, as the daemon's own requests do: never
+    /// through a proxy the environment names. For git on the host.
+    pub fn through_proxy(mut self, proxy: Option<&str>) -> Guarded {
+        self.proxy = Some(Box::new(proxy.map(str::to_string)));
         self
     }
 
@@ -1028,6 +1052,7 @@ impl Guarded {
                 self.environment
                     .iter()
                     .filter(|(name, _)| kept(name))
+                    .filter(|(name, _)| self.proxy.is_none() || !names_a_proxy(name))
                     .map(|(name, value)| (name, value)),
             )
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1038,6 +1063,9 @@ impl Guarded {
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", ":")
             .env(NO_PROMPT.0, NO_PROMPT.1);
+        if let Some(Some(proxy)) = self.proxy.as_deref() {
+            command.arg("-c").arg(format!("http.proxy={proxy}"));
+        }
         command
     }
 
@@ -1965,6 +1993,58 @@ mod tests {
             }
         });
         url
+    }
+
+    /// A proxy that counts the connections made to it and closes each.
+    fn counting_proxy() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = count.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer);
+            }
+        });
+        (url, count)
+    }
+
+    #[test]
+    fn the_daemons_git_goes_through_the_proxy_its_config_names_and_no_other() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (named, through_named) = counting_proxy();
+        let (environment, through_environment) = counting_proxy();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("web.git");
+        let ask = |guarded: Guarded| {
+            let mut guarded = guarded.quiet();
+            guarded.global = PathBuf::from("/dev/null");
+            for name in ["http_proxy", "HTTPS_PROXY", "ALL_PROXY"] {
+                guarded
+                    .environment
+                    .push((name.into(), environment.clone().into()));
+            }
+            let git = Git::Guarded(guarded);
+            let _ = git.init_bare(&repo);
+            let listed = git
+                .try_bare(&repo, &["ls-remote", "http://example.invalid/octo/web.git"])
+                .unwrap();
+            assert!(!listed.ok);
+        };
+        // The daemon, with a proxy in its config.
+        ask(Guarded::new(None, Vetting::Enforce).through_proxy(Some(&named)));
+        assert_eq!(through_named.load(SeqCst), 1);
+        assert_eq!(through_environment.load(SeqCst), 0);
+        // The daemon, with none.
+        ask(Guarded::new(None, Vetting::Enforce).through_proxy(None));
+        assert_eq!(through_named.load(SeqCst), 1);
+        assert_eq!(through_environment.load(SeqCst), 0);
+        // nucleate takes the environment's.
+        ask(Guarded::new(None, Vetting::Enforce));
+        assert_eq!(through_environment.load(SeqCst), 1);
     }
 
     #[test]

@@ -89,9 +89,12 @@ fn guarded(settings: &Settings, environment: &Environment, stopped_with_caller: 
     if let Some(dir) = git::remotes_dir(&settings.path) {
         guarded = guarded.keeping_remotes_in(dir);
     }
-    if stopped_with_caller {
-        guarded = guarded.stopped_with_caller();
-    }
+    // Inside a container, git keeps the container's own way out; on the
+    // host, it goes the way the daemon's own requests go.
+    guarded = match stopped_with_caller {
+        true => guarded.stopped_with_caller(),
+        false => guarded.through_proxy(settings.proxy.as_deref()),
+    };
     // A driver in a container chooses its worktrees' repositories, but only
     // among the folders of the environments in that container, which is all
     // of the box it can see: the box holds them there.

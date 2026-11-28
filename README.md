@@ -381,8 +381,10 @@ waiting to be sent: what was recorded for one account never reaches another.
 no one else can write it; its group may only when that group is the user's
 own, with no one else in it. Until then it keeps the config it had, or does
 not start. `nucleated init` writes it mode 600. No request `nucleated` makes
-to Watch, GitHub or `[notify]` goes through a proxy unless the config's
-`proxy` names one: `HTTPS_PROXY` and its kin are not read for them.
+to Watch, GitHub or `[notify]`, and no fetch or push it has git make over
+https, goes through a proxy unless the config's `proxy` names one:
+`HTTPS_PROXY` and its kin are not read for them. `nucleate` uses the proxy
+its environment names.
 
 ## nucleated
 
@@ -462,7 +464,8 @@ worktree_actions = false
 # unless set: no name is read, kept or sent.
 session_names = false
 
-# The proxy every request leaving the box goes through. Left out, none.
+# The proxy every request the daemon makes goes through: Watch, GitHub,
+# [notify], and git over https. Left out, none.
 # proxy = "http://proxy.internal:3128"
 
 [watch]
@@ -1564,7 +1567,8 @@ there:
   own settings for these never count, even if git reads them.
 - It starts git with none of its caller's environment but `PATH`, `HOME`,
   `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`,
-  `XDG_CONFIG_HOME`, `SSH_AUTH_SOCK`, `GNUPGHOME`, the proxy variables,
+  `XDG_CONFIG_HOME`, `SSH_AUTH_SOCK`, `GNUPGHOME`, the proxy variables
+  (for `nucleate` only: the daemon's git uses the config's `proxy`),
   `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_AUTHOR_*`, `GIT_COMMITTER_*`,
   `EMAIL`, `GH_TOKEN` and `GITHUB_TOKEN`. `GIT_SSH_COMMAND`, `GIT_ASKPASS`,
   `GIT_ALLOW_PROTOCOL` and the rest are left out.
