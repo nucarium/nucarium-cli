@@ -562,6 +562,47 @@ fn heartbeats_follow_the_longer_of_the_configured_and_the_servers_interval() {
 }
 
 #[test]
+fn a_wait_watch_asks_for_is_never_longer_than_an_hour_however_large_it_is() {
+    // An interval too large for any clock: the daemon neither stops nor
+    // goes quiet for longer than an hour.
+    let rig = Rig::new();
+    let (mock, knobs) = api();
+    knobs.heartbeat_interval.store(u64::MAX, Ordering::SeqCst);
+    rig.sign_in(&mock.url);
+    let mut daemon = daemon(&rig);
+    let start = Instant::now();
+    let beats = || mock.to("/v1/heartbeats:ingest").len();
+    daemon.tick(start);
+    daemon.tick(start + secs(3_599));
+    assert_eq!(beats(), 1);
+    daemon.tick(start + secs(3_600));
+    assert_eq!(beats(), 2);
+    assert_eq!(daemon.state(true).heartbeat.interval_s, 3_600);
+
+    // A rate limit with no end, on a heartbeat and on events.
+    let rig = Rig::new();
+    let (mock, knobs) = api();
+    rig.sign_in(&mock.url);
+    let mut daemon = Daemon::new(rig.settings(), timings());
+    daemon.tick(start);
+    knobs.heartbeat_status.store(429, Ordering::SeqCst);
+    knobs.events_status.store(429, Ordering::SeqCst);
+    knobs.retry_after.store(u64::MAX, Ordering::SeqCst);
+    needs_input(&rig, "s1");
+    daemon.tick(start + secs(61));
+    assert_eq!(mock.to("/v1/heartbeats:ingest").len(), 2);
+    assert_eq!(mock.to("/v1/events:ingest").len(), 1);
+    knobs.heartbeat_status.store(0, Ordering::SeqCst);
+    knobs.events_status.store(0, Ordering::SeqCst);
+    daemon.tick(start + secs(61 + 3_599));
+    assert_eq!(mock.to("/v1/events:ingest").len(), 1);
+    daemon.tick(start + secs(61 + 3_600));
+    assert_eq!(mock.to("/v1/heartbeats:ingest").len(), 3);
+    assert_eq!(mock.to("/v1/events:ingest").len(), 2);
+    assert!(rig.spooled().is_empty());
+}
+
+#[test]
 fn a_failed_heartbeat_is_tried_again_before_the_next_one_is_due() {
     let rig = Rig::new();
     let (mock, knobs) = api();
@@ -781,8 +822,8 @@ fn a_working_sessions_tool_calls_reach_watch_once_in_five_minutes() {
     let start = Instant::now();
     daemon.tick(start);
     // The hooks' clock, moved by hand: a prompt, then a tool call a minute
-    // for twelve minutes.
-    let began = SystemTime::now();
+    // for twelve minutes, all of it already past.
+    let began = SystemTime::now() - secs(15 * 60);
     emit_at(&rig, "UserPromptSubmit", "s1", json!({}), began);
     for minute in 1..=12 {
         emit_at(
@@ -814,7 +855,7 @@ fn the_five_minutes_survive_a_restart_of_the_daemon() {
     let rig = Rig::new();
     let (mock, _) = api();
     rig.sign_in(&mock.url);
-    let began = SystemTime::now();
+    let began = SystemTime::now() - secs(15 * 60);
     let start = Instant::now();
     let mut first = daemon(&rig);
     first.tick(start);
@@ -1353,6 +1394,105 @@ fn a_rejected_token_stops_the_sending_and_a_new_login_resumes_it() {
     assert!(rig.spooled().is_empty());
 }
 
+/// Sign the box in as `nucleate login` does, for a machine of `api_url`.
+fn store_login(rig: &Rig, api_url: &str, token: &str, machine: &str) {
+    use nucleate::credentials::{self, Login, Token};
+    // A file's time is the daemon's only sign that it changed.
+    std::thread::sleep(Duration::from_millis(1100));
+    credentials::store(
+        &rig.home.token_file(),
+        &Token::parse(token).unwrap(),
+        &Login {
+            api_url: api_url.to_string(),
+            machine_id: Some(machine.to_string()),
+            ..Login::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn events_recorded_for_one_account_never_reach_another() {
+    let rig = Rig::new();
+    let (first, knobs) = api();
+    store_login(&rig, &first.url, TOKEN, "mac_first");
+    let mut daemon = Daemon::new(rig.settings(), timings());
+    let start = Instant::now();
+    daemon.tick(start);
+    knobs.events_status.store(503, Ordering::SeqCst);
+    needs_input(&rig, "before");
+    daemon.tick(start + secs(1));
+    assert_eq!(rig.spooled().len(), 1);
+
+    // Signed in again, for another account's machine.
+    let (second, _) = api();
+    store_login(
+        &rig,
+        &second.url,
+        "nuc_another_accounts_token_1",
+        "mac_second",
+    );
+    daemon.tick(start + secs(2));
+    needs_input(&rig, "after");
+    daemon.tick(start + secs(3));
+    let told: Vec<Value> = batches(&second).concat();
+    assert_eq!(
+        told.iter()
+            .map(|e| e["session_id"].clone())
+            .collect::<Vec<_>>(),
+        [json!("after")]
+    );
+    assert!(rig.spooled().is_empty());
+
+    // A daemon started after the switch does not send them either.
+    let rig = Rig::new();
+    let (first, knobs) = api();
+    store_login(&rig, &first.url, TOKEN, "mac_first");
+    let mut daemon_a = Daemon::new(rig.settings(), timings());
+    daemon_a.tick(start);
+    knobs.events_status.store(503, Ordering::SeqCst);
+    needs_input(&rig, "before");
+    daemon_a.tick(start + secs(1));
+    drop(daemon_a);
+    let (second, _) = api();
+    store_login(
+        &rig,
+        &second.url,
+        "nuc_another_accounts_token_1",
+        "mac_second",
+    );
+    let mut daemon_b = Daemon::new(rig.settings(), timings());
+    daemon_b.tick(start + secs(2));
+    daemon_b.tick(start + secs(30));
+    assert!(batches(&second).concat().is_empty());
+    assert!(rig.spooled().is_empty());
+}
+
+#[test]
+fn a_new_token_for_the_same_machine_keeps_what_is_waiting() {
+    let rig = Rig::new();
+    let (mock, knobs) = api();
+    store_login(&rig, &mock.url, TOKEN, "mac_same");
+    let mut daemon = Daemon::new(rig.settings(), timings());
+    let start = Instant::now();
+    daemon.tick(start);
+    knobs.events_status.store(503, Ordering::SeqCst);
+    needs_input(&rig, "waiting");
+    daemon.tick(start + secs(1));
+    knobs.events_status.store(0, Ordering::SeqCst);
+    store_login(
+        &rig,
+        &mock.url,
+        "nuc_the_same_machines_new_token",
+        "mac_same",
+    );
+    daemon.tick(start + secs(2));
+    daemon.tick(start + secs(30));
+    let last = batches(&mock).pop().unwrap();
+    assert_eq!(last[0]["session_id"], "waiting");
+    assert!(rig.spooled().is_empty());
+}
+
 #[test]
 fn an_event_watch_refuses_is_set_aside_and_the_rest_are_delivered() {
     let rig = Rig::new();
@@ -1387,6 +1527,37 @@ fn an_event_watch_refuses_is_set_aside_and_the_rest_are_delivered() {
     let before = mock.to("/v1/events:ingest").len();
     daemon.tick(start + secs(60));
     assert_eq!(mock.to("/v1/events:ingest").len(), before);
+}
+
+#[test]
+fn an_answer_that_refuses_more_events_than_were_sent_is_counted_from_what_was_sent() {
+    let rig = Rig::new();
+    let mock = Mock::start(|request: &Request| match request.path.as_str() {
+        "/v1/heartbeats:ingest" => Reply::json(
+            200,
+            json!({ "received_at": "2026-11-19T12:00:00.000Z", "heartbeat_interval_s": 60 }),
+        ),
+        "/v1/events:ingest" => Reply::json(
+            200,
+            json!({
+                "received_at": "2026-11-19T12:00:00.000Z", "accepted": 0, "duplicates": 0,
+                "rejected": [
+                    { "event_id": "not-one-it-was-sent", "reason": "x" },
+                    { "event_id": "nor-this-one-either", "reason": "x" },
+                ],
+            }),
+        ),
+        _ => Reply::problem(404, "not_found"),
+    });
+    rig.sign_in(&mock.url);
+    let mut daemon = daemon(&rig);
+    let start = Instant::now();
+    daemon.tick(start);
+    needs_input(&rig, "s1");
+    daemon.tick(start + secs(1));
+    assert_eq!(mock.to("/v1/events:ingest").len(), 1);
+    assert_eq!(daemon.state(true).events.sent, 1);
+    assert!(rig.spooled().is_empty());
 }
 
 #[test]
@@ -1447,6 +1618,66 @@ fn past_its_limit_the_spool_drops_routine_events_before_needs_input() {
         .map(|record| record["event"]["session_id"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(kept, ["waiting", "s4", "s5", "s6", "s7"]);
+}
+
+#[test]
+fn one_environments_flood_drops_only_its_own_events() {
+    let rig = Rig::new();
+    let (mock, knobs) = api();
+    rig.sign_in(&mock.url);
+    rig.configure_in_container(&format!(
+        "[watch]\ntoken_file = \"{}\"\n[spool]\nmax_events = 5\n\
+         [[environment]]\nname = \"client-b\"\nroot = \"{}\"\ncheck = \"true\"\n",
+        rig.home.token_file().display(),
+        rig.root.display()
+    ));
+    knobs.events_status.store(503, Ordering::SeqCst);
+    let mut daemon = daemon(&rig);
+    daemon.tick(Instant::now());
+    // The owner's session on the host waits on them first; then a
+    // container fills its own folder with urgent events.
+    let write = |dir: &std::path::Path, env: &str, session: &str, ms: u64| {
+        let at = SystemTime::now() + Duration::from_millis(ms);
+        let draft = Draft {
+            env_id: env.into(),
+            session_id: session.into(),
+            ..Draft::default()
+        };
+        Spool::new(dir)
+            .write(&Record {
+                event: Envelope::new(EventType::PermissionPrompt, draft, at).unwrap(),
+                at_ms: unix_ms(at),
+                workspace: None,
+                process: None,
+            })
+            .unwrap();
+    };
+    write(&rig.spool_dir(), "client-b", "owner-waits", 0);
+    for n in 0..20 {
+        write(
+            &rig.container_spool(),
+            "client-a",
+            &format!("flood-{n}"),
+            1 + n,
+        );
+    }
+    daemon.tick(Instant::now() + secs(1));
+    assert_eq!(rig.spooled().len(), 1, "the host's event was dropped");
+    assert_eq!(rig.spooled_in_container().len(), 5);
+    knobs.events_status.store(0, Ordering::SeqCst);
+    daemon.tick(Instant::now() + secs(400));
+    let delivered = batches(&mock).pop().unwrap();
+    assert!(delivered
+        .iter()
+        .any(|event| event["session_id"] == "owner-waits"));
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|e| e["env_id"] == "client-a")
+            .count(),
+        5
+    );
+    assert!(rig.spooled().is_empty());
 }
 
 // ---- no target --------------------------------------------------------

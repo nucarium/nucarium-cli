@@ -210,6 +210,32 @@ pub fn tidy(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
         .collect()
 }
 
+/// The text of a regular file of at most `max` bytes, a link to one
+/// included, which an agent may have put there. Anything else is an error,
+/// and nothing of it is read: a pipe is opened without waiting and refused,
+/// a folder or a device is not opened, and a file over the cap is not read.
+fn read_regular(path: &Path, max: u64) -> std::io::Result<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let looked = fs::metadata(path)?;
+    if !looked.is_file() || looked.len() > max {
+        return Err(std::io::Error::other("not a small plain file"));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || (opened.dev(), opened.ino()) != (looked.dev(), looked.ino()) {
+        return Err(std::io::Error::other("not the file that was looked at"));
+    }
+    let mut text = String::new();
+    file.take(max + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > max {
+        return Err(std::io::Error::other("too large"));
+    }
+    Ok(text)
+}
+
 /// The access token in a Claude Code config folder, when there is one that
 /// has not expired. Only `accessToken` and `expiresAt` are read.
 pub fn access_token(config_dir: &Path, now: SystemTime) -> Result<Token, Failure> {
@@ -225,9 +251,7 @@ pub fn access_token(config_dir: &Path, now: SystemTime) -> Result<Token, Failure
         #[serde(rename = "expiresAt")]
         expires_at: Option<u64>,
     }
-    let mut text = String::new();
-    fs::File::open(config_dir.join(".credentials.json"))
-        .and_then(|file| file.take(MAX_CREDENTIALS).read_to_string(&mut text))
+    let text = read_regular(&config_dir.join(".credentials.json"), MAX_CREDENTIALS)
         .map_err(|_| Failure::NoLogin)?;
     // serde's own error could quote a value from the file, so it is dropped
     // unread.
@@ -246,10 +270,11 @@ pub fn access_token(config_dir: &Path, now: SystemTime) -> Result<Token, Failure
     Ok(token)
 }
 
-/// The HTTP client for the usage endpoint: a time limit, and no redirect,
-/// which could carry the token to another host.
-pub fn client() -> ureq::Agent {
+/// The HTTP client for the usage endpoint: a time limit, no redirect, which
+/// could carry the token to another host, and no proxy but the config's.
+pub fn client(proxy: Option<&str>) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .proxy(crate::watch::configured_proxy(proxy))
         .timeout_global(Some(TIMEOUT))
         .http_status_as_error(false)
         .max_redirects(0)
@@ -515,12 +540,24 @@ pub fn run_schedule(config: &Path, stop: &AtomicBool) {
     if housekeeping::wait(stop, FIRST_AFTER) {
         return;
     }
-    let client = client();
+    let mut client: Option<(Option<String>, ureq::Agent)> = None;
     let mut due: BTreeMap<String, Instant> = BTreeMap::new();
     let mut said: BTreeMap<String, String> = BTreeMap::new();
     let mut known: Option<BTreeMap<String, String>> = None;
     loop {
         if let Ok(settings) = settings::load_from(config) {
+            if client
+                .as_ref()
+                .is_none_or(|(proxy, _)| *proxy != settings.proxy)
+            {
+                client = Some((
+                    settings.proxy.clone(),
+                    self::client(settings.proxy.as_deref()),
+                ));
+            }
+            let Some((_, client)) = &client else {
+                continue;
+            };
             let read: Vec<&Environment> = settings
                 .environments
                 .iter()
@@ -541,7 +578,7 @@ pub fn run_schedule(config: &Path, stop: &AtomicBool) {
                     read_one(
                         &settings.state_dir,
                         environment,
-                        |token| fetch(&client, USAGE_URL, token),
+                        |token| fetch(client, USAGE_URL, token),
                         SystemTime::now(),
                     )
                 }));
@@ -775,6 +812,40 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_a_folder_or_a_huge_file_in_place_of_the_login_never_holds_the_reader() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".credentials.json");
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C string; makes a named pipe nobody writes.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let config_dir = dir.path().to_path_buf();
+        let (sent, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(access_token(&config_dir, now()).map(|_| ()));
+        });
+        assert_eq!(
+            heard.recv_timeout(Duration::from_secs(5)),
+            Ok(Err(Failure::NoLogin)),
+            "a pipe at .credentials.json held the reader"
+        );
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert_eq!(
+            access_token(dir.path(), now()).map(|_| ()),
+            Err(Failure::NoLogin)
+        );
+        fs::remove_dir(&file).unwrap();
+        // A sparse file far past the cap is refused without being read.
+        let huge = fs::File::create(&file).unwrap();
+        huge.set_len(64 * 1024 * 1024 * 1024).unwrap();
+        assert_eq!(
+            access_token(dir.path(), now()).map(|_| ()),
+            Err(Failure::NoLogin)
+        );
+    }
+
+    #[test]
     fn a_token_is_read_only_while_it_has_more_than_a_minute_left() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -911,7 +982,7 @@ mod tests {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/oauth/usage", server.server_addr());
         let token = Token::parse(TOKEN).unwrap();
-        let client = client();
+        let client = client(None);
         let answering = std::thread::spawn(move || {
             let mut seen = Vec::new();
             for (status, body) in [(200, SAMPLE), (401, "{\"error\":\"the body\"}"), (302, "")] {

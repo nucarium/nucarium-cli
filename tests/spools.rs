@@ -128,14 +128,15 @@ fn each_environments_own_folder_is_read_beside_the_shared_one() {
     ));
     let mock = gate::watch();
     rig.sign_in(&mock.url);
+    // A host environment, and a container started before the change,
+    // still write the shared folder: the container until it starts again
+    // with its own.
     write(
-        &rig.container_spool(),
+        &rig.spool_dir(),
         EventType::PermissionPrompt,
         0,
-        session("client-a", "in-the-container"),
+        session("client-a", "from-before-the-restart"),
     );
-    // A host environment, and a container started before the change,
-    // still write the shared folder.
     write(
         &rig.spool_dir(),
         EventType::PermissionPrompt,
@@ -143,10 +144,10 @@ fn each_environments_own_folder_is_read_beside_the_shared_one() {
         session("client-b", "on-the-host"),
     );
     write(
-        &rig.spool_dir(),
+        &rig.container_spool(),
         EventType::PermissionPrompt,
         2,
-        session("client-a", "from-before-the-restart"),
+        session("client-a", "in-the-container"),
     );
     // A folder named for no environment of this box is not read.
     let stranger = rig.home.state_dir().join("spools").join("client-z");
@@ -173,6 +174,117 @@ fn each_environments_own_folder_is_read_beside_the_shared_one() {
     assert!(rig.spooled_in_container().is_empty());
     assert!(rig.spooled().is_empty());
     assert_eq!(entries(&stranger).len(), 1);
+}
+
+#[test]
+fn once_a_container_has_written_its_own_folder_the_shared_one_no_longer_speaks_for_it() {
+    let rig = Rig::new();
+    rig.configure_in_container(&format!(
+        "[[environment]]\nname = \"client-b\"\nroot = \"{}\"\ncheck = \"true\"\n",
+        rig.root.display()
+    ));
+    let mock = gate::watch();
+    rig.sign_in(&mock.url);
+    write(
+        &rig.container_spool(),
+        EventType::PermissionPrompt,
+        0,
+        session("client-a", "in-the-container"),
+    );
+    gate::tick(&rig);
+    // Anything on the host, which writes the shared folder, speaking for
+    // the container, or for an environment this box does not have.
+    write(
+        &rig.spool_dir(),
+        EventType::PermissionPrompt,
+        1,
+        session("client-a", "forged-from-the-host"),
+    );
+    write(
+        &rig.spool_dir(),
+        EventType::PermissionPrompt,
+        2,
+        session("client-z", "for-no-environment"),
+    );
+    write(
+        &rig.spool_dir(),
+        EventType::PermissionPrompt,
+        3,
+        session("client-b", "on-the-host"),
+    );
+    gate::tick(&rig);
+    let mut told = names(&sent(&mock));
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            ("client-a".to_string(), "in-the-container".to_string()),
+            ("client-b".to_string(), "on-the-host".to_string()),
+        ]
+    );
+    assert!(rig.spooled().is_empty());
+    let store = Store::new(&rig.home.state_dir());
+    assert!(store.load("client-a", "forged-from-the-host").is_none());
+    assert!(store.load("client-z", "for-no-environment").is_none());
+}
+
+#[test]
+fn a_record_from_the_future_or_with_an_id_no_hook_makes_holds_no_session_still() {
+    let rig = Rig::new();
+    rig.configure_in_container("");
+    let mock = gate::watch();
+    rig.sign_in(&mock.url);
+    let spool = rig.container_spool();
+    let planted = |id: &str, kind: EventType, at: SystemTime| {
+        let mut event = Envelope::new(kind, session("client-a", "s1"), at).unwrap();
+        event.event_id = id.to_string();
+        let record = Record {
+            event,
+            at_ms: unix_ms(at),
+            workspace: None,
+            process: None,
+        };
+        Spool::new(&spool).write(&record).unwrap();
+    };
+    let now = SystemTime::now();
+    // An id that sorts after every real one, and one a year ahead.
+    planted("zzzzzzzz", EventType::SessionEnd, now);
+    let ahead = Envelope::new(
+        EventType::SessionEnd,
+        session("client-a", "s1"),
+        now + Duration::from_secs(365 * 86_400),
+    )
+    .unwrap();
+    planted(&ahead.event_id, EventType::SessionEnd, now);
+    // A record whose hook time is past any clock.
+    let late = Envelope::new(EventType::SessionEnd, session("client-a", "s1"), now).unwrap();
+    Spool::new(&spool)
+        .write(&Record {
+            event: late,
+            at_ms: u64::MAX,
+            workspace: None,
+            process: None,
+        })
+        .unwrap();
+    gate::tick(&rig);
+    assert!(rig.spooled_in_container().is_empty());
+    // The session's real events still move it.
+    write(
+        &spool,
+        EventType::PermissionPrompt,
+        0,
+        session("client-a", "s1"),
+    );
+    gate::tick(&rig);
+    let store = Store::new(&rig.home.state_dir());
+    assert_eq!(
+        store.load("client-a", "s1").map(|session| session.status),
+        Some(nucleate::sessions::Status::NeedsInput)
+    );
+    assert_eq!(
+        names(&sent(&mock)),
+        [("client-a".to_string(), "s1".to_string())]
+    );
 }
 
 #[test]

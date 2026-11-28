@@ -24,6 +24,17 @@ pub const SCOPE: &str = "ingest";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const MAX_BODY: u64 = 1024 * 1024;
 
+/// The longest Watch may ask the box to wait, between heartbeats or before
+/// trying again. A longer wait in an answer is taken as this one: a box told
+/// to wait for ever would look dark, and one told a number too large for a
+/// clock would stop.
+pub const MAX_SERVER_WAIT: Duration = Duration::from_secs(3_600);
+
+/// A wait Watch asked for, in seconds, held to [`MAX_SERVER_WAIT`].
+pub fn server_wait(seconds: u64) -> Duration {
+    Duration::from_secs(seconds).min(MAX_SERVER_WAIT)
+}
+
 /// Why a request did not succeed, sorted by what the caller should do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -803,7 +814,8 @@ impl Heartbeat {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HeartbeatAck {
-    #[serde(default)]
+    /// Held to [`MAX_SERVER_WAIT`]; anything but a whole number is nothing.
+    #[serde(default, deserialize_with = "interval")]
     pub heartbeat_interval_s: Option<u64>,
     /// The [`AHEAD`] and [`EVENT_AHEAD`] fields this Watch takes, by name. A
     /// Watch that says nothing takes none of them.
@@ -813,6 +825,14 @@ pub struct HeartbeatAck {
     /// Watch says nothing, which is none.
     #[serde(default, deserialize_with = "actions")]
     pub worktree_actions: Vec<Action>,
+}
+
+/// The interval Watch asks for, read without ever failing the answer it is
+/// part of, and never longer than [`MAX_SERVER_WAIT`].
+fn interval<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(Value::deserialize(deserializer)?
+        .as_u64()
+        .map(|seconds| seconds.min(MAX_SERVER_WAIT.as_secs())))
 }
 
 /// Worktree actions, read without ever failing the answer they are part of.
@@ -911,9 +931,17 @@ pub struct Client {
 
 impl Client {
     /// A client for the API at `base_url`. No request takes longer than `timeout`.
+    /// No proxy is used.
     pub fn new(base_url: &str, timeout: Duration) -> Result<Client> {
+        Client::via(base_url, timeout, None)
+    }
+
+    /// As [`Client::new`], through the proxy the config names, if any. A
+    /// proxy named in the environment is never used.
+    pub fn via(base_url: &str, timeout: Duration, proxy: Option<&str>) -> Result<Client> {
         let base = normalize_api_url(base_url)?;
         let agent = ureq::Agent::config_builder()
+            .proxy(configured_proxy(proxy))
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
             // A redirect could carry the token to another host. The API does
@@ -940,7 +968,7 @@ impl Client {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+            .map(server_wait);
         let body = response
             .body_mut()
             .with_config()
@@ -1072,6 +1100,14 @@ impl Client {
             Err(other) => TokenStatus::Unknown(other),
         }
     }
+}
+
+/// The proxy the config names, for an HTTP client. Nothing when it names
+/// none: ureq would otherwise take one from `HTTPS_PROXY` and its kin, and
+/// whatever can set the daemon's environment would then see every request.
+/// The config's value was checked when the config was read.
+pub fn configured_proxy(proxy: Option<&str>) -> Option<ureq::Proxy> {
+    proxy.and_then(|proxy| ureq::Proxy::new(proxy).ok())
 }
 
 fn transport(error: ureq::Error) -> ApiError {
