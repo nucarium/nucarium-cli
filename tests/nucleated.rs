@@ -532,6 +532,32 @@ fn init_writes_a_first_config_the_daemon_can_read() {
 }
 
 #[test]
+fn init_writes_a_config_only_its_owner_can_change_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    let home = Home::new();
+    let root = home.dir.join("work");
+    fs::create_dir_all(&root).unwrap();
+    let mut command = home.nucleated();
+    command.args(["init", "--env", "demo", "--root", root.to_str().unwrap()]);
+    // SAFETY: `umask` is async-signal-safe and touches no memory.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let out = run(&mut command, "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mode = fs::metadata(home.config_file())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
 fn the_unit_runs_the_daemon_as_a_user_service_and_asks_for_no_privileges() {
     let home = Home::new();
     let unit = String::from_utf8(run(home.nucleated().arg("unit"), "").stdout).unwrap();
