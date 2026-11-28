@@ -176,9 +176,10 @@ fn clone_names_the_repo_from_the_url() {
         let out = run(rig.nucleate().args(["clone", url]), "");
         stderr(&out)
     };
-    // Each fails at the fetch, after the name is settled; the name is in the path it tried.
+    // It fails at the fetch, after the name is settled; the name is in the path it tried.
     assert!(named("https://example.invalid/your-org/api.git").contains("api.git"));
-    assert!(named("git@example.invalid:your-org/console").contains("console.git"));
+    // An ssh host that cannot be looked up is refused before anything is made.
+    assert!(named("git@example.invalid:your-org/console").contains("cannot clone"));
     // A failed clone leaves nothing behind.
     assert!(!rig.root.join(".repos/_/api.git").exists());
     assert!(!rig.root.join(".repos/_/console.git").exists());
