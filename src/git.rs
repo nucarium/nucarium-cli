@@ -1852,7 +1852,11 @@ impl Guarded {
     /// Learn, in the sweep, the remote of the bare repository `bare` from
     /// its config, if it has none kept and the check takes both. Reporting
     /// only, a repository refused for its config is learned all the same.
-    /// An error is one the repository itself did not cause.
+    /// One whose config cannot be read is looked at again, [`SWEEP_TRIES`]
+    /// times in all: a moment's load is no reason to leave it with no
+    /// remote. Still unread, it is the repository's own doing, unless git
+    /// cannot be run at all, which is an error. So is one the repository
+    /// itself did not cause.
     fn sweep_one(&self, remotes: &remotes::Remotes, nucleus: &Path, bare: &Path) -> Result<()> {
         // Only a folder of its own, never a link, in the nucleus.
         let real = std::fs::symlink_metadata(bare).is_ok_and(|meta| meta.is_dir());
@@ -1862,6 +1866,24 @@ impl Guarded {
         if !real || !resolved.starts_with(nucleus) || resolved == nucleus {
             return Ok(());
         }
+        for attempt in 1..=SWEEP_TRIES {
+            match self.sweep_look(bare, &resolved) {
+                Looked::Remote(common, url) => {
+                    return remotes.keep_if_none(&common, &url).map(drop)
+                }
+                Looked::Nothing => return Ok(()),
+                Looked::Unread if attempt < SWEEP_TRIES => std::thread::sleep(SWEEP_PAUSE),
+                Looked::Unread => {}
+            }
+        }
+        if !self.runs() {
+            bail!("git could not be run");
+        }
+        Ok(())
+    }
+
+    /// What the sweep finds in the bare repository `bare`, at `resolved`.
+    fn sweep_look(&self, bare: &Path, resolved: &Path) -> Looked {
         let common = match self.vet(bare, true, false, None) {
             Ok(pinned) => pinned.common,
             Err(refused)
@@ -1869,16 +1891,40 @@ impl Guarded {
                     && refused.reason == Reason::Config
                     && !resolved.join("commondir").exists() =>
             {
-                resolved
+                resolved.to_path_buf()
             }
-            Err(_) => return Ok(()),
+            Err(refused) if refused.reason == Reason::Unreadable => return Looked::Unread,
+            Err(_) => return Looked::Nothing,
         };
-        // A config that cannot be read now is one the repository made so.
-        if let Ok(Some(url)) = self.configured_remote(&common) {
-            remotes.keep_if_none(&common, &url)?;
+        match self.configured_remote(&common) {
+            Ok(Some(url)) => Looked::Remote(common, url),
+            Ok(None) => Looked::Nothing,
+            Err(_) => Looked::Unread,
         }
-        Ok(())
     }
+
+    /// Whether git can be run here at all.
+    fn runs(&self) -> bool {
+        let mut command = self.unproxied();
+        command.current_dir("/").arg("--version");
+        crate::bounded::run(&mut command, CONFIG_TIMEOUT, MAX_CONFIG).is_ok_and(|out| out.ok)
+    }
+}
+
+/// How many times the sweep looks at a repository whose config it cannot
+/// read, and how long it waits between.
+const SWEEP_TRIES: u32 = 3;
+const SWEEP_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the sweep finds in one repository.
+enum Looked {
+    /// The remote its config names, which the check takes, and its common
+    /// folder.
+    Remote(PathBuf, String),
+    /// None it can keep.
+    Nothing,
+    /// Its config could not be read.
+    Unread,
 }
 
 /// How a caller runs git: as the user would, guarded, as `nucleate` and
@@ -2032,9 +2078,9 @@ impl Git {
     /// has one the check takes in its config, then learn no more there.
     /// From then on a repository in it has a remote only if `nucleate
     /// clone` keeps one for it. Nothing for a nucleus already swept, or
-    /// where no remotes are kept. One that cannot be listed, or whose
-    /// remotes cannot be written, is not marked swept, and is swept again
-    /// next time.
+    /// where no remotes are kept. One that cannot be listed, whose
+    /// remotes cannot be written, or where git cannot be run, is not marked
+    /// swept, and is swept again next time.
     pub fn adopt_remotes(&self, list: impl FnOnce() -> Result<Vec<PathBuf>>) -> Result<()> {
         let Git::Guarded(guarded) = self else {
             return Ok(());
@@ -2878,6 +2924,33 @@ mod tests {
         let git = Git::Guarded(guarded);
         git.keep_remote(&bare, kept).unwrap();
         (bare, git)
+    }
+
+    #[test]
+    fn a_repo_whose_config_cannot_be_read_for_a_moment_keeps_its_remote_in_the_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let web_url = "https://github.com/octo/web.git";
+        let (web, guarded) = nucleus(&root, web_url);
+        let mut guarded = guarded(Vetting::Enforce).sweeping_remotes();
+        guarded.remotes = Some(super::remotes::Remotes::at(root.join("remotes")));
+        let git = Git::Guarded(guarded);
+        let config = web.join("config");
+        let mode = move |mode: u32| {
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(0o000);
+        let readable = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            mode(0o644);
+        });
+        git.adopt_remotes(|| Ok(vec![web.clone()])).unwrap();
+        readable.join().unwrap();
+        assert_eq!(
+            git.remote(&web).unwrap(),
+            super::Remote::At(web_url.to_string())
+        );
     }
 
     #[test]
