@@ -67,10 +67,29 @@ pub fn create_private_dir(dir: &Path) -> Result<()> {
 /// share a temporary file.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
+/// A name for a temporary file beside `name`, to be renamed over it: this
+/// write's alone, and not one another program can guess ahead of time to
+/// leave something in its place.
+fn temporary_name(name: &str) -> String {
+    let mut bytes = [0u8; 8];
+    // Without system randomness the name is still this write's own; it is
+    // only guessable, and a file made under it never replaces what is there.
+    let random = match getrandom::fill(&mut bytes) {
+        Ok(()) => u64::from_ne_bytes(bytes),
+        Err(_) => 0,
+    };
+    format!(
+        ".{name}.{}.{}.{random:016x}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Write a file only its owner can read, by writing a temporary file beside it
 /// and renaming, so a reader never sees half of it. The temporary file is
 /// this write's alone: two writers of one file, in two processes or two
-/// threads of one, each rename a whole file of their own.
+/// threads of one, each rename a whole file of their own. It is made new,
+/// never opened through a link or over a file already there.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -80,18 +99,21 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .ok_or_else(|| anyhow!("{} has no file name", path.display()))?
         .to_string_lossy();
-    let tmp = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        WRITES.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = dir.join(temporary_name(&name));
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut made = false;
     let written = (|| -> Result<()> {
         let mut file = options.open(&tmp)?;
-        // The mode above only applies to a file this call creates.
+        made = true;
+        // The mode above is narrowed by the umask, never widened.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -102,7 +124,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         fs::rename(&tmp, path)?;
         Ok(())
     })();
-    if written.is_err() {
+    // Only a file this write made is removed: whatever was under the name
+    // before it, if anything was, is not this write's.
+    if written.is_err() && made {
         let _ = fs::remove_file(&tmp);
     }
     written.with_context(|| format!("writing {}", path.display()))
@@ -381,8 +405,7 @@ impl Dir {
     }
 
     fn replace_as(&self, name: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-        let tmp = format!(".{name}.{}.tmp", std::process::id());
-        let _ = self.unlink(&tmp);
+        let tmp = temporary_name(name);
         self.write_new(&tmp, bytes, true, mode)?;
         let (from, to) = (c_string(tmp.as_bytes())?, c_string(name.as_bytes())?);
         // SAFETY: the descriptor this folder owns, twice, and two valid C
@@ -580,6 +603,26 @@ mod tests {
         let mut names = held.names(16);
         names.sort();
         assert_eq!(names, ["folder", "link", "made", "target"]);
+    }
+
+    #[test]
+    fn a_private_write_never_writes_through_a_link_left_for_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "kept").unwrap();
+        // A link under every name the next writes of this process could
+        // have been expected to use.
+        let next = WRITES.load(Ordering::Relaxed);
+        for n in next..next + 64 {
+            let name = format!(".file.{}.{n}.tmp", std::process::id());
+            symlink(&victim, dir.path().join(name)).unwrap();
+        }
+        write_private(&dir.path().join("file"), b"written").unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("file")).unwrap(),
+            "written"
+        );
     }
 
     #[test]
