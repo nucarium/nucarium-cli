@@ -85,6 +85,21 @@ pub(crate) fn temporary_name(name: &str) -> String {
     )
 }
 
+/// Make a new file only its owner can read. Anything already under the
+/// name, a link included, is an error and is left as it is.
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    options.open(path)
+}
+
 /// Write a file only its owner can read, by writing a temporary file beside it
 /// and renaming, so a reader never sees half of it. The temporary file is
 /// this write's alone: two writers of one file, in two processes or two
@@ -100,18 +115,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .ok_or_else(|| anyhow!("{} has no file name", path.display()))?
         .to_string_lossy();
     let tmp = dir.join(temporary_name(&name));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
     let mut made = false;
     let written = (|| -> Result<()> {
-        let mut file = options.open(&tmp)?;
+        let mut file = create_private_file(&tmp)?;
         made = true;
         // The mode above is narrowed by the umask, never widened.
         #[cfg(unix)]
@@ -759,6 +765,22 @@ mod tests {
             fs::read_to_string(dir.path().join("file")).unwrap(),
             "written"
         );
+    }
+
+    #[test]
+    fn a_private_file_is_made_new_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "kept").unwrap();
+        symlink(&victim, dir.path().join("link")).unwrap();
+        symlink(dir.path().join("nothing"), dir.path().join("dangling")).unwrap();
+        assert!(create_private_file(&dir.path().join("link")).is_err());
+        assert!(create_private_file(&dir.path().join("dangling")).is_err());
+        assert!(create_private_file(&victim).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept");
+        assert!(!dir.path().join("nothing").exists());
+        create_private_file(&dir.path().join("new")).unwrap();
+        assert!(dir.path().join("new").is_file());
     }
 
     #[test]
