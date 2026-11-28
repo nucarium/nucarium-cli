@@ -351,8 +351,8 @@ pub fn sample(settings: &Settings, now: SystemTime) -> (Heartbeat, Vec<(String, 
 /// Where a spool folder's records come from, and so whom they may speak for.
 #[derive(Debug, Clone, Copy)]
 enum Origin<'a> {
-    /// The shared folder: the host's hooks, the drivers' looks, and
-    /// containers started before their own folder existed.
+    /// The shared folder, which every host session can write: the hooks
+    /// of the host's environments with no driver.
     Shared,
     /// The daemon's own folder.
     Daemon,

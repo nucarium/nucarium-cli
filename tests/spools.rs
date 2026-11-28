@@ -262,6 +262,52 @@ fn the_shared_folder_speaks_only_for_host_environments_with_no_driver() {
 }
 
 #[test]
+fn a_hook_in_a_driven_host_environment_writes_nothing_and_one_beside_it_is_heard() {
+    use serde_json::json;
+    let rig = Rig::new();
+    let driven = rig.home.dir.join("t3-work");
+    std::fs::create_dir_all(driven.join("task")).unwrap();
+    rig.configure(&format!(
+        "[[environment]]\nname = \"t3\"\nroot = \"{root}\"\ndriver = \"t3code\"\n\
+         check = \"true\"\ndriver_home = \"{home}\"\ndriver_poll = \"off\"\n",
+        root = driven.display(),
+        home = rig.home.dir.join("no-t3-here").display(),
+    ));
+    let prompt = |session: &str, cwd: &Path, env: Option<&str>| {
+        let mut command = rig.nucleated();
+        command.args(["hook", "Notification"]);
+        if let Some(env) = env {
+            command.args(["--env", env]);
+        }
+        let payload = json!({
+            "session_id": session, "cwd": cwd, "notification_type": "permission_prompt",
+        });
+        let out = common::run(&mut command, &payload.to_string());
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    };
+
+    prompt("named-for-the-driver", &driven.join("task"), Some("t3"));
+    prompt("in-the-drivers-folder", &driven.join("task"), None);
+    prompt("on-the-host", &rig.root, None);
+
+    let spooled: Vec<(String, String)> = rig
+        .spooled()
+        .iter()
+        .map(|record| {
+            (
+                record["event"]["env_id"].as_str().unwrap().to_string(),
+                record["event"]["session_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spooled,
+        [("client-a".to_string(), "on-the-host".to_string())]
+    );
+}
+
+#[test]
 fn an_environment_moved_from_its_container_to_the_host_is_heard_from_the_shared_folder() {
     let rig = Rig::new();
     rig.configure_in_container("");

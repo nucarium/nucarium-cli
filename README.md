@@ -731,6 +731,8 @@ NAME` in every command, and its payload is read only by that agent's adapter.
 The environment is then looked for among those that run that agent, by that
 agent's own config-folder variable or by folder. An environment watched
 through a driver takes any agent's hooks that are run from inside its folder.
+On the host such a hook writes nothing: the driver's looks say what runs
+there.
 
 Each agent has one adapter, in a file of its own under `src/agent/`:
 
