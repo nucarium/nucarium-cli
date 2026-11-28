@@ -8,9 +8,11 @@
 //! There is more than one. Each container environment writes its own folder,
 //! `<state_dir>/spools/<environment>/`, mounted where the shared one would
 //! be, so its hook writes it as it always has; the daemon knows which
-//! environment a record came from by the folder it is in. Host environments,
-//! the daemon itself, and containers started before their own folder existed
-//! write the shared one, `<state_dir>/spool`. A folder a container writes is
+//! environment a record came from by the folder it is in. Host environments
+//! write the shared one, `<state_dir>/spool`, which speaks only for those
+//! with no driver, and the daemon its own, `<state_dir>/spools/.daemon`. A
+//! container started before its own folder existed is not heard until it
+//! starts again. A folder a container writes is
 //! read as hostile: regular files only, never through a link, never more
 //! than [`MAX_FILE`] of one, never more than a set number in one pass. A
 //! file is looked at by its name in the folder held open, before anything
@@ -170,15 +172,12 @@ fn set_aside_name(event_id: &str, origin: &str) -> String {
 /// environment's key can start with `_`.
 const SHARED_ORIGIN: &str = "_shared";
 
-/// The daemon's own spool folder, for what it writes itself: the end of a
-/// session whose agent has gone. Under `spools/`, where no container mounts
-/// it; a name no environment can have.
+/// The daemon's own spool folder, for what it writes itself: its drivers'
+/// looks, what sessions left behind, and the end of a session whose agent
+/// has gone. Under `spools/`, where no container mounts it; a name no
+/// environment can have.
 const DAEMON_FOLDER: &str = ".daemon";
 const DAEMON_ORIGIN: &str = "_daemon";
-
-/// Where the daemon notes each container environment that has written its
-/// own folder. From then on the shared folder no longer speaks for it.
-const SPOKEN_FOLDER: &str = ".spoken";
 
 fn file_name(event_id: &str) -> String {
     format!("{event_id}.json")
@@ -454,25 +453,6 @@ impl Spool {
             }
         }
     }
-}
-
-/// Note that a container environment has written its own folder.
-pub fn note_spoken(state_dir: &Path, environment: &str) {
-    if !valid_env_key(environment) {
-        return;
-    }
-    let path = spools_dir(state_dir).join(SPOKEN_FOLDER).join(environment);
-    if fs::symlink_metadata(&path).is_err() {
-        let _ = paths::write_private(&path, b"");
-    }
-}
-
-/// Whether a container environment has written its own folder: once it
-/// has, it was started with that folder in place of the shared one, and
-/// the shared one no longer speaks for it.
-pub fn has_spoken(state_dir: &Path, environment: &str) -> bool {
-    valid_env_key(environment)
-        && fs::symlink_metadata(spools_dir(state_dir).join(SPOKEN_FOLDER).join(environment)).is_ok()
 }
 
 #[cfg(test)]

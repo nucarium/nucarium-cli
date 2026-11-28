@@ -598,11 +598,10 @@ and all mode 600:
 
 | Path | Holds |
 |---|---|
-| `spool/<event_id>.json` | One event waiting to be sent. Written to a temporary name and renamed. Deleted once Watch has it. Host environments and the daemon write here. |
+| `spool/<event_id>.json` | One event waiting to be sent. Written to a temporary name and renamed. Deleted once Watch has it. Host environments' hooks write here. |
 | `spool/rejected/` | Events from `spool/` that Watch refused, set aside before they went to `spools/.rejected/`. Counted and kept for `max_age`, never retried; nothing new goes here. |
 | `spools/<environment>/<event_id>.json` | The same, from a container environment's hook: each container has its own folder, mounted where `spool/` would be. |
-| `spools/.daemon/<event_id>.json` | The same, written by the daemon itself: the end of a session whose agent process has gone. No container has it mounted. |
-| `spools/.spoken/<environment>` | An empty file: that container has written its own folder, and `spool/` no longer speaks for it. |
+| `spools/.daemon/<event_id>.json` | The same, written by the daemon itself: what its drivers' looks find, what a session left behind, and the end of a session whose agent process has gone. No container has it mounted. |
 | `account.json` | The API and the machine id the box last reported to, so that events recorded for one account are never sent to another. |
 | `spools/.rejected/` | Events from `spool/` and those folders that Watch refused or that are not records. Kept for `max_age`, never retried. No container has it mounted. |
 | `sessions/<environment>/<session_id>.json` | What the box knows about each session: status, since when, repos, branch, when an event for it was last sent, and the agent process its hooks last ran from. `nucleated status` reads these. |
@@ -1319,10 +1318,11 @@ The hook writes one file per event. In a container environment that file is
 in the container's own spool folder, `spools/<environment>/`; elsewhere it is
 in `spool/`. The daemon reads both, and reads each container's folder as
 something the container controls: regular files only, never through a link,
-none larger than 64 KiB, and a record only for that folder's environment. A
-container started before its own folder existed goes on writing `spool/`
-until it restarts; once it has written its own folder, `spool/` no longer
-speaks for it. `spool/` speaks only for the environments in the config. A
+none larger than 64 KiB, and a record only for that folder's environment.
+`spool/` speaks only for host environments with no driver; a record there for
+any other environment is removed. A container started before its own folder
+existed is not heard until it restarts. The daemon writes what it learns from
+drivers, and what sessions left, to its own folder, `spools/.daemon/`. A
 record is taken only with an id this program makes, from no more than five
 minutes ahead of the daemon's clock and no older than `max_age`. The daemon
 sends "needs input" events as

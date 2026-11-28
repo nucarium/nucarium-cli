@@ -468,7 +468,7 @@ fn an_outcome_waits_ten_seconds_and_comes_at_most_once_a_minute_for_a_session() 
     let mut daemon = stopped_session(&rig, &worktree);
     let mut reporter = Reporter::default();
     let spooled_outcomes = || {
-        rig.spooled()
+        rig.spooled_by_daemon()
             .iter()
             .filter(|record| record["event"]["type"] == "outcome")
             .count()

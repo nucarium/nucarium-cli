@@ -180,7 +180,7 @@ fn look(rig: &Rig, n: u64) -> Memory {
 
 /// What is waiting in the spool, as (session, event type), oldest first.
 fn spooled(rig: &Rig) -> Vec<(String, String)> {
-    rig.spooled()
+    rig.spooled_by_daemon()
         .iter()
         .map(|record| {
             assert_eq!(record["event"]["env_id"], "herdr");
@@ -194,8 +194,8 @@ fn spooled(rig: &Rig) -> Vec<(String, String)> {
 
 /// Empty the spool, returning what was in it.
 fn drain(rig: &Rig) -> Vec<Value> {
-    let held = rig.spooled();
-    for entry in std::fs::read_dir(rig.spool_dir())
+    let held = rig.spooled_by_daemon();
+    for entry in std::fs::read_dir(rig.daemon_spool())
         .into_iter()
         .flatten()
         .flatten()
@@ -268,7 +268,7 @@ fn with_no_herdr_socket_there_the_environment_is_alive_and_nothing_else_is_said(
         let memory = common::look(&rig, "herdr", SystemTime::now());
         assert_eq!(memory.condition, Condition::Absent, "{name}");
         assert!(memory.sessions.is_empty(), "{name}");
-        assert!(rig.spooled().is_empty(), "{name}");
+        assert!(rig.spooled_by_daemon().is_empty(), "{name}");
 
         gate::tick(&rig);
         let beat = gate::said(&mock);
@@ -328,7 +328,7 @@ fn a_herdr_that_stops_answering_properly_ends_nothing_and_says_nothing() {
             let memory = look(&rig, 1 + n as u64);
             assert_eq!(memory.condition, condition, "{name}, answer {n}");
             assert_eq!(memory.sessions.len(), 1, "{name}, answer {n}");
-            assert!(rig.spooled().is_empty(), "{name}, answer {n}");
+            assert!(rig.spooled_by_daemon().is_empty(), "{name}, answer {n}");
         }
 
         // A socket file nothing listens on any more.
@@ -338,7 +338,7 @@ fn a_herdr_that_stops_answering_properly_ends_nothing_and_says_nothing() {
         let memory = look(&rig, 20);
         assert_eq!(memory.condition, Condition::Unreachable, "{name}");
         assert_eq!(memory.sessions.len(), 1, "{name}");
-        assert!(rig.spooled().is_empty(), "{name}");
+        assert!(rig.spooled_by_daemon().is_empty(), "{name}");
 
         // When it is back, the session is where it was, and nothing is said twice.
         watch_herdr(&rig, name, &fake.path);
@@ -356,7 +356,7 @@ fn a_herdr_that_takes_the_call_and_never_answers_costs_one_short_look() {
         let memory = look(&rig, 0);
         assert!(started.elapsed() < LOOK_LIMIT, "{name}");
         assert_eq!(memory.condition, Condition::Timeout, "{name}");
-        assert!(rig.spooled().is_empty(), "{name}");
+        assert!(rig.spooled_by_daemon().is_empty(), "{name}");
     }
 }
 
@@ -512,7 +512,7 @@ fn a_herdr_core_terminal_whose_agent_has_hooks_of_its_own_is_left_to_them() {
         vec![&core_id("t8")]
     );
     let from_driver: Vec<Value> = rig
-        .spooled()
+        .spooled_by_daemon()
         .into_iter()
         .filter(|record| record["event"]["env_id"] == "herdr")
         .collect();
@@ -611,7 +611,7 @@ fn a_herdr_tui_agent_that_has_hooks_of_its_own_is_left_to_them() {
     hook(&rig, "SessionStart", unmarked, &worktree, &[]);
     // The daemon takes the hooks' events in, so their sessions are known.
     gate::tick(&rig);
-    assert!(rig.spooled().is_empty());
+    assert!(rig.spooled_by_daemon().is_empty());
     assert!(rig.spooled_in_container().is_empty());
 
     let mut second = agent("term_b2", "w1:p2", "working");
@@ -872,7 +872,7 @@ fn nothing_herdr_core_says_beside_the_state_leaves_the_box() {
     ));
     expected.sort();
     assert_eq!(from_driver, expected);
-    for record in rig.spooled() {
+    for record in rig.spooled_by_daemon() {
         for key in record["event"].as_object().unwrap().keys() {
             assert!(gate::EVENT_FIELDS.contains(&key.as_str()), "{key}");
         }
@@ -888,7 +888,7 @@ fn nothing_herdr_core_says_beside_the_state_leaves_the_box() {
 
 /// What is in the spool for one environment, as (session, event type).
 fn spooled_from(rig: &Rig, environment: &str) -> Vec<(String, String)> {
-    rig.spooled()
+    rig.spooled_by_daemon()
         .iter()
         .filter(|record| record["event"]["env_id"] == environment)
         .map(|record| {
@@ -1051,7 +1051,7 @@ fn nothing_the_herdr_tui_says_beside_the_state_leaves_the_box() {
     }
     expected.sort();
     assert_eq!(from_driver, expected);
-    for record in rig.spooled() {
+    for record in rig.spooled_by_daemon() {
         for key in record["event"].as_object().unwrap().keys() {
             assert!(gate::EVENT_FIELDS.contains(&key.as_str()), "{key}");
         }

@@ -142,7 +142,7 @@ fn censuses(rig: &Rig) -> usize {
 }
 
 fn outcomes_spooled(rig: &Rig) -> usize {
-    rig.spooled()
+    rig.spooled_by_daemon()
         .iter()
         .filter(|record| record["event"]["type"] == "outcome")
         .count()
@@ -621,7 +621,7 @@ fn whatever_a_container_prints_in_place_of_an_answer_is_known_as_nothing() {
     ask_for_outcome(rig);
     boxed.reporter().tick(&rig.settings(), SystemTime::now());
     assert_eq!(outcomes_spooled(rig), 1);
-    let spooled = rig.spooled().len();
+    let spooled = rig.spooled_by_daemon().len();
     for (what, does) in hostile {
         rig.container_does("agent-env-client-a", &does);
         let hangs = does.contains("sleep 60");
@@ -645,7 +645,7 @@ fn whatever_a_container_prints_in_place_of_an_answer_is_known_as_nothing() {
             "{what} took {:?}",
             seen.took
         );
-        assert_eq!(rig.spooled().len(), spooled, "{what}");
+        assert_eq!(rig.spooled_by_daemon().len(), spooled, "{what}");
         // Cleanup knows nothing either, and removes nothing. (One that
         // hangs is given its full minute there.)
         if !hangs {
@@ -770,7 +770,7 @@ fn no_string_a_container_hands_over_but_names_words_and_numbers_is_taken() {
         &format!("exec cat '{}'", file.display()),
     );
     // Checked as the host checks an answer about the whole nucleus.
-    let spooled = rig.spooled().len();
+    let spooled = rig.spooled_by_daemon().len();
     for (field, answer) in &marked {
         assert!(answer.to_string().contains(MARK), "{field}");
         fs::write(&file, answer.to_string()).unwrap();
@@ -817,7 +817,7 @@ fn no_string_a_container_hands_over_but_names_words_and_numbers_is_taken() {
         fs::write(&file, answer.to_string()).unwrap();
         assert!(outcome(&boxed, &session).is_none(), "{field}");
     }
-    assert_eq!(rig.spooled().len(), spooled);
+    assert_eq!(rig.spooled_by_daemon().len(), spooled);
     // The answer as it should be is taken.
     fs::write(&file, good().to_string()).unwrap();
     let _ = fs::remove_file(rig.home.state_dir().join("unsaved.json"));
@@ -879,7 +879,7 @@ fn what_a_real_census_reads_stays_in_the_container() {
     );
     boxed.reporter().tick(&rig.settings(), SystemTime::now());
     assert!(rig
-        .spooled()
+        .spooled_by_daemon()
         .iter()
         .any(|record| record["event"]["type"] == "outcome"));
     gate::tick(rig);

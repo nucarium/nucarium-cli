@@ -871,7 +871,22 @@ impl Rig {
 
     /// The events waiting in the spool, oldest first.
     pub fn spooled(&self) -> Vec<serde_json::Value> {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(self.spool_dir())
+        Self::records_in(&self.spool_dir())
+    }
+
+    /// The records waiting in the daemon's own spool folder, oldest first:
+    /// what it writes of its drivers' looks and of what sessions left.
+    pub fn spooled_by_daemon(&self) -> Vec<serde_json::Value> {
+        Self::records_in(&self.daemon_spool())
+    }
+
+    /// The daemon's own spool folder.
+    pub fn daemon_spool(&self) -> PathBuf {
+        self.home.state_dir().join("spools").join(".daemon")
+    }
+
+    fn records_in(dir: &Path) -> Vec<serde_json::Value> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|entries| entries.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
         files.retain(|path| path.extension().is_some_and(|ext| ext == "json"));
