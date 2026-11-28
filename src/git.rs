@@ -891,9 +891,9 @@ pub struct Guarded {
     /// credential helpers, for each repository's git folder, read the first
     /// time a call there needs it.
     pins: std::sync::Arc<std::sync::Mutex<PinsKnown>>,
-    /// The files of the user's global config the pins may come from
-    /// ([`Guarded::pinned_from`]), found the first time they are needed.
-    pinned_from: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeSet<PathBuf>>>,
+    /// What the user's global config and the files it brings in hold
+    /// ([`Guarded::user_config`]), found the first time it is needed.
+    user_config: std::sync::Arc<std::sync::OnceLock<UserConfig>>,
     /// Where each repository's remote is kept, out of the reach of the
     /// sessions that write the repository: fetches and pushes go there,
     /// whatever its config says. Nothing inside a container, whose
@@ -1013,7 +1013,7 @@ impl Guarded {
             stopped_with_caller: false,
             environment: std::env::vars_os().collect(),
             pins: Default::default(),
-            pinned_from: Default::default(),
+            user_config: Default::default(),
             remotes: kept_remotes(),
             proxy: None,
             learns: true,
@@ -1107,6 +1107,36 @@ impl Guarded {
     }
 
     fn command(&self) -> Command {
+        let mut command = self.unproxied();
+        // Given in the environment, which only this user can read, and not
+        // on the command line, which every process can: a proxy's address
+        // can hold a password. Empty, git uses no proxy, whatever the user's
+        // own config names. Given too for each address the user's config
+        // names a proxy for, which git would otherwise take over a plain
+        // `http.proxy`.
+        if let Some(proxy) = self.proxy.as_deref() {
+            let value = proxy.as_deref().unwrap_or_default();
+            let keys = std::iter::once("http.proxy".to_string()).chain(
+                self.user_config()
+                    .proxied
+                    .iter()
+                    .map(|address| format!("http.{address}.proxy")),
+            );
+            let mut count = 0;
+            for (at, key) in keys.enumerate() {
+                command
+                    .env(format!("GIT_CONFIG_KEY_{at}"), key)
+                    .env(format!("GIT_CONFIG_VALUE_{at}"), value);
+                count = at + 1;
+            }
+            command.env("GIT_CONFIG_COUNT", count.to_string());
+        }
+        command
+    }
+
+    /// Git as [`Guarded::command`] starts it, but for the proxy: for reading
+    /// the user's config, which reaches no network.
+    fn unproxied(&self) -> Command {
         let mut command = Command::new("git");
         command
             .env_clear()
@@ -1125,16 +1155,6 @@ impl Guarded {
             .env("GIT_PAGER", "cat")
             .env("GIT_EDITOR", ":")
             .env(NO_PROMPT.0, NO_PROMPT.1);
-        // Given in the environment, which only this user can read, and not
-        // on the command line, which every process can: a proxy's address
-        // can hold a password. Empty, git uses no proxy, whatever the user's
-        // own config names.
-        if let Some(proxy) = self.proxy.as_deref() {
-            command
-                .env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "http.proxy")
-                .env("GIT_CONFIG_VALUE_0", proxy.as_deref().unwrap_or_default());
-        }
         command
     }
 
@@ -1145,7 +1165,7 @@ impl Guarded {
     /// repository: an `includeIf "gitdir:…"` in the global config holds for
     /// the one the call runs in. Only the global config is read; the
     /// repository's own is not, and what an include its state decides
-    /// brings in is left out ([`Guarded::pinned_from`]).
+    /// brings in is left out ([`UserConfig::pinned_from`]).
     fn pins(&self, pinned: Option<&Pinned>) -> std::sync::Arc<Vec<OsString>> {
         let key = pinned.map(|pinned| pinned.git_dir.clone());
         let mut known = self
@@ -1174,7 +1194,7 @@ impl Guarded {
             .unwrap_or_default();
         // Each entry follows the file it is from. Only those from the files
         // a repository's state cannot bring in are kept.
-        let from = self.pinned_from();
+        let from = &self.user_config().pinned_from;
         let listed = String::from_utf8_lossy(&listed);
         let mut parts = listed.split('\0');
         let mut kept = Vec::new();
@@ -1197,74 +1217,67 @@ impl Guarded {
         pins
     }
 
-    /// The files of the user's global config, resolved, whose settings may
-    /// be pinned: the global config, and each file it brings in, at any
-    /// depth, by `include` or by `includeIf "gitdir:…"`, which holds by
-    /// where the repository is. Not one that an `includeIf` of any other
-    /// kind brings in, even by way of others: `onbranch:` and `hasconfig:`
-    /// hold by the branch a repository is on and the remotes its config
-    /// names, which a session can set. Nor, when where one such would lead
-    /// is not known, any but the global config itself.
-    fn pinned_from(&self) -> std::collections::BTreeSet<PathBuf> {
-        self.pinned_from
-            .get_or_init(|| {
-                let global = Path::new("/").join(&self.global);
-                let Ok(global) = global.canonicalize() else {
-                    return Default::default();
-                };
-                let home = self
-                    .environment
-                    .iter()
-                    .find(|(name, _)| name == "HOME")
-                    .map(|(_, value)| PathBuf::from(value));
-                let mut by_place = std::collections::BTreeSet::from([global.clone()]);
-                let mut by_state = std::collections::BTreeSet::new();
-                let mut doubt = false;
-                // Each file, and whether it is reached by way of a condition
-                // a repository's state decides.
-                let mut next = vec![(global.clone(), false, 0)];
-                let mut seen = std::collections::BTreeSet::new();
-                while let Some((file, stated, depth)) = next.pop() {
-                    if !seen.insert((file.clone(), stated)) || seen.len() > MAX_INCLUDED {
-                        doubt |= seen.len() > MAX_INCLUDED;
-                        continue;
-                    }
-                    if stated {
-                        by_state.insert(file.clone());
-                    } else {
-                        by_place.insert(file.clone());
-                    }
-                    if depth >= MAX_INCLUDE_DEPTH {
-                        continue;
-                    }
-                    for (condition, target) in self.includes_of(&file, home.as_deref()) {
-                        let by_where = condition.as_deref().is_none_or(|condition| {
-                            let condition = condition.to_ascii_lowercase();
-                            condition.starts_with("gitdir:") || condition.starts_with("gitdir/i:")
-                        });
-                        match target {
-                            Some(target) => next.push((target, stated || !by_where, depth + 1)),
-                            None => doubt |= !by_where || stated,
-                        }
+    /// What the user's global config holds, found once by walking it and
+    /// every file it brings in, at any depth ([`UserConfig`]).
+    fn user_config(&self) -> &UserConfig {
+        self.user_config.get_or_init(|| {
+            let global = Path::new("/").join(&self.global);
+            let Ok(global) = global.canonicalize() else {
+                return UserConfig::default();
+            };
+            let home = self
+                .environment
+                .iter()
+                .find(|(name, _)| name == "HOME")
+                .map(|(_, value)| PathBuf::from(value));
+            let mut by_place = std::collections::BTreeSet::from([global.clone()]);
+            let mut by_state = std::collections::BTreeSet::new();
+            let mut proxied = std::collections::BTreeSet::new();
+            let mut doubt = false;
+            // Each file, and whether it is reached by way of a condition a
+            // repository's state decides.
+            let mut next = vec![(global.clone(), false, 0)];
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some((file, stated, depth)) = next.pop() {
+                if !seen.insert((file.clone(), stated)) || seen.len() > MAX_INCLUDED {
+                    doubt |= seen.len() > MAX_INCLUDED;
+                    continue;
+                }
+                if stated {
+                    by_state.insert(file.clone());
+                } else {
+                    by_place.insert(file.clone());
+                }
+                let read = self.read_user_file(&file, home.as_deref());
+                proxied.extend(read.proxied);
+                if depth >= MAX_INCLUDE_DEPTH {
+                    continue;
+                }
+                for (condition, target) in read.includes {
+                    let by_where = condition.as_deref().is_none_or(|condition| {
+                        let condition = condition.to_ascii_lowercase();
+                        condition.starts_with("gitdir:") || condition.starts_with("gitdir/i:")
+                    });
+                    match target {
+                        Some(target) => next.push((target, stated || !by_where, depth + 1)),
+                        None => doubt |= !by_where || stated,
                     }
                 }
-                if doubt {
-                    return std::collections::BTreeSet::from([global]);
-                }
-                by_place.difference(&by_state).cloned().collect()
-            })
-            .clone()
+            }
+            let pinned_from = match doubt {
+                true => std::collections::BTreeSet::from([global]),
+                false => by_place.difference(&by_state).cloned().collect(),
+            };
+            UserConfig {
+                pinned_from,
+                proxied,
+            }
+        })
     }
 
-    /// What one file of the user's config includes: each include's
-    /// condition, if it has one, and the file it names, resolved, if that
-    /// is there. Nothing for one where it would lead is not known.
-    fn includes_of(
-        &self,
-        file: &Path,
-        home: Option<&Path>,
-    ) -> Vec<(Option<String>, Option<PathBuf>)> {
-        let mut command = self.command();
+    /// What one file of the user's config holds, read alone.
+    fn read_user_file(&self, file: &Path, home: Option<&Path>) -> UserFile {
+        let mut command = self.unproxied();
         command
             .current_dir("/")
             .args(["config", "--no-includes", "--null", "--list", "--file"])
@@ -1273,14 +1286,26 @@ impl Guarded {
             .ok()
             .filter(|out| out.ok)
         else {
-            return vec![(Some(String::new()), None)];
+            return UserFile {
+                includes: vec![(Some(String::new()), None)],
+                proxied: Vec::new(),
+            };
         };
         let text = String::from_utf8_lossy(&out.stdout);
-        let mut found = Vec::new();
+        let mut found = UserFile::default();
         for entry in text.split('\0') {
             let Some((key, value)) = entry.split_once('\n') else {
                 continue;
             };
+            // `http.<address>.proxy`: git lower-cases the section and the
+            // name, and gives the address as it is written.
+            if let Some(address) = key
+                .strip_prefix("http.")
+                .and_then(|rest| rest.strip_suffix(".proxy"))
+            {
+                found.proxied.push(address.to_string());
+                continue;
+            }
             let Some(rest) = key.strip_suffix(".path") else {
                 continue;
             };
@@ -1304,7 +1329,7 @@ impl Guarded {
                 },
                 None => None,
             };
-            found.push((condition, target));
+            found.includes.push((condition, target));
         }
         found
     }
@@ -1700,6 +1725,34 @@ impl Remote {
             name,
         })
     }
+}
+
+/// What the user's global config, and every file it brings in, holds.
+#[derive(Debug, Default)]
+struct UserConfig {
+    /// The files, resolved, whose settings may be pinned: the global
+    /// config, and each file it brings in, at any depth, by `include` or by
+    /// `includeIf "gitdir:…"`, which holds by where the repository is. Not
+    /// one that an `includeIf` of any other kind brings in, even by way of
+    /// others: `onbranch:` and `hasconfig:` hold by the branch a repository
+    /// is on and the remotes its config names, which a session can set.
+    /// Nor, when where one such would lead is not known, any but the global
+    /// config itself.
+    pinned_from: std::collections::BTreeSet<PathBuf>,
+    /// Each address any of them names a proxy for, `http.<address>.proxy`,
+    /// whatever brings the file in.
+    proxied: std::collections::BTreeSet<String>,
+}
+
+/// What one file of the user's config holds.
+#[derive(Debug, Default)]
+struct UserFile {
+    /// Each include's condition, if it has one, and the file it names,
+    /// resolved, if that is there. Nothing for one where it would lead is
+    /// not known.
+    includes: Vec<(Option<String>, Option<PathBuf>)>,
+    /// Each address it names a proxy for.
+    proxied: Vec<String>,
 }
 
 /// Where one call of git goes, as [`Remote::named`] gives it.
@@ -2420,6 +2473,49 @@ mod tests {
             .bare(&repo, &["config", "--get", "http.proxy"])
             .unwrap_or_default();
         assert_eq!(said, "");
+    }
+
+    #[test]
+    fn a_proxy_the_users_config_names_for_an_address_is_not_used_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("web.git");
+        Git::Plain.init_bare(&repo).unwrap();
+        plain_git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let global = dir.path().join("gitconfig");
+        let included = dir.path().join("included");
+        std::fs::write(
+            &global,
+            format!(
+                "[http \"https://github.com/\"]\n\tproxy = http://127.0.0.1:9/\n\
+                 [includeIf \"onbranch:main\"]\n\tpath = {}\n",
+                included.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &included,
+            "[http \"https://git.example/octo\"]\n\tproxy = http://127.0.0.1:8/\n",
+        )
+        .unwrap();
+        for (named, want) in [
+            (None, ""),
+            (Some("http://127.0.0.1:7/"), "http://127.0.0.1:7/"),
+        ] {
+            let mut guarded = Guarded::new(None, Vetting::Enforce)
+                .quiet()
+                .through_proxy(named);
+            guarded.global = global.clone();
+            let git = Git::Guarded(guarded);
+            for url in [
+                "https://github.com/octo/web.git",
+                "https://git.example/octo/web.git",
+            ] {
+                let said = git
+                    .try_bare(&repo, &["config", "--get-urlmatch", "http.proxy", url])
+                    .unwrap();
+                assert_eq!(said.stdout.trim(), want, "{url} with {named:?}");
+            }
+        }
     }
 
     #[test]

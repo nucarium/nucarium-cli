@@ -388,8 +388,8 @@ own, with no one else in it. Until then it keeps the config it had, or does
 not start. `nucleated init` writes it mode 600. No request `nucleated` makes
 to Watch, GitHub or `[notify]`, and no fetch or push it has git make over
 https, goes through a proxy unless the config's `proxy` names one:
-`HTTPS_PROXY` and its kin, and an `http.proxy` in your own git config, are
-not read for them. Git is given the config's proxy in its environment, never
+`HTTPS_PROXY` and its kin, and a proxy your own git config names, as
+`http.proxy` or for one address as `http.<url>.proxy`, are not read for them. Git is given the config's proxy in its environment, never
 on its command line, where any process could read a password in it.
 `nucleate` uses the proxy its environment names.
 
