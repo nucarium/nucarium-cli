@@ -8,7 +8,8 @@
 //! .worktrees/<session>/      one folder per session
 //!     .workspace.json        the session's manifest
 //!     <repo>/                a linked git worktree of one bare clone
-//! .seeds/<repo>/             untracked files copied into new worktrees
+//! .seeds/<owner>/<repo>/     untracked files copied into new worktrees
+//! .seeds/_/<repo>/           the same, for a repo with no owner
 //! ```
 //!
 //! A repo is available when its clone exists. A nucleus made before owner
@@ -40,6 +41,76 @@ const AGENTS: &str = "AGENTS.md";
 const MAX_MANIFEST: u64 = 1024 * 1024;
 /// Where the worktrees a session's subagents make go, inside the session.
 pub(crate) const SUBWORKTREES: &str = ".subworktrees";
+/// A repository's list of the seed files it wants, which it commits.
+const WORKTREE_INCLUDE: &str = ".worktreeinclude";
+/// The most of a `.worktreeinclude` that is read: a list of patterns.
+const MAX_INCLUDE: u64 = 64 * 1024;
+/// The most one seed file may hold: an `.env`, a local config.
+const MAX_SEED: u64 = 64 * 1024 * 1024;
+/// The most of a worktree's `.git` file that is read: one line.
+const MAX_POINTER: u64 = 4096;
+/// Where in `.seeds` new worktrees are checked out: see [`Staging`].
+const CHECKOUTS: &str = ".checkouts";
+
+/// Beside a checkout's worktree in [`Staging`], the branch git made for it.
+const MADE_BRANCH: &str = ".branch";
+/// The most of `.checkouts` one sweep looks at.
+const MAX_CHECKOUTS: usize = 1024;
+
+/// A folder of nucleate's own, `.seeds/.checkouts` in the nucleus, where
+/// git checks a worktree out before it is moved into a session. A sandboxed
+/// session cannot write `.seeds`, so nothing on the path git is given there
+/// can be swapped for a link. Each checkout has a folder of its own,
+/// removed when done, and locked while in use, so that what a checkout
+/// stopped part way left is told apart and swept: see
+/// [`Workspace::sweep_checkouts`].
+struct Staging {
+    above: paths::Dir,
+    name: String,
+    dir: paths::Dir,
+    path: PathBuf,
+}
+
+impl Staging {
+    /// One in the nucleus whose seeds are at `seeds`, if that folder is
+    /// there, is not a link and is on the volume `device` is, so that the
+    /// worktree can be moved from it. None otherwise.
+    fn new(seeds: &Path, device: u64) -> Option<Staging> {
+        let above = paths::Dir::open(seeds, false)
+            .ok()?
+            .at_or_make(CHECKOUTS, 0o700)
+            .ok()?;
+        if above.identity().ok()?.0 != device {
+            return None;
+        }
+        // Shared, so that no sweep looks between the folder being made and
+        // it being locked. Where locks do not work, no sweep runs either.
+        let _ = above.lock(false, true);
+        let name = paths::temporary_name("checkout");
+        above.make_dir(&name, 0o700).ok()?;
+        let dir = above.at(&name).ok()?;
+        if let Ok(false) = dir.lock(true, false) {
+            return None;
+        }
+        let _ = above.unlock();
+        Some(Staging {
+            path: seeds.join(CHECKOUTS).join(&name),
+            above,
+            name,
+            dir,
+        })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // A worktree still here is left, with its note, for a sweep.
+        if self.dir.names(2).iter().all(|name| name == MADE_BRANCH) {
+            let _ = self.dir.unlink(MADE_BRANCH);
+            let _ = self.above.remove_dir(&self.name);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoInfo {
@@ -281,26 +352,46 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+/// Copy the seed at `src`, one of the owner's, to the entry `name` of the
+/// worktree folder `into`, held open. The worktree is the repository's, and
+/// what it commits may be a link: a folder on the way is never reached
+/// through one, and a file or a link that is there is replaced as an entry,
+/// never written through. A link among the seeds is copied as a link.
+fn copy_seed(src: &Path, into: &paths::Dir, name: &str) -> Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(src)?;
-        let _ = fs::remove_file(dst);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, dst)?;
-        #[cfg(not(unix))]
-        let _ = target;
+        match into.look(name) {
+            Ok(entry) if entry.dir => bail!("a folder is where {name} goes"),
+            Ok(_) => into.unlink(name)?,
+            Err(_) => {}
+        }
+        into.symlink(&target, name)?;
     } else if meta.is_dir() {
-        fs::create_dir_all(dst)?;
+        let below = into.at_or_make(name, 0o777)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+            let Some(inner) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            copy_seed(&entry.path(), &below, &inner)?;
         }
     } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        // Never a pipe or a device, and never through a link swapped in.
+        let looked = paths::look_regular(src)?;
+        if looked.len > MAX_SEED {
+            bail!("{} is too large to seed", src.display());
         }
-        fs::copy(src, dst)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(paths::open_looked(src, &looked)?, MAX_SEED + 1),
+            &mut bytes,
+        )?;
+        if bytes.len() as u64 > MAX_SEED {
+            bail!("{} is too large to seed", src.display());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        into.replace_with_mode(name, &bytes, meta.permissions().mode() & 0o777)?;
     }
     Ok(())
 }
@@ -500,8 +591,91 @@ impl Workspace {
         self.worktrees(bare).is_ok_and(|registered| {
             registered
                 .iter()
-                .all(|worktree| !self.leaves_alone(worktree))
+                .all(|worktree| !self.leaves_alone(worktree) || self.staged(worktree))
         })
+    }
+
+    /// True for a worktree in a folder of `.seeds/.checkouts`: one being
+    /// checked out, or left by a checkout stopped part way.
+    fn staged(&self, path: &Path) -> bool {
+        let checkouts = Self::resolved(&self.seeds_dir.join(CHECKOUTS));
+        let resolved = Self::resolved(path);
+        resolved != checkouts && resolved.starts_with(&checkouts)
+    }
+
+    /// Remove what checkouts stopped before their worktree moved into a
+    /// session left in `.seeds/.checkouts`: a folder there that no running
+    /// checkout holds locked. A worktree in it is removed with git, and the
+    /// branch git made for it deleted; then the folder goes, all of it.
+    fn sweep_checkouts(&self) {
+        let Ok(above) =
+            paths::Dir::open(&self.seeds_dir, false).and_then(|seeds| seeds.at(CHECKOUTS))
+        else {
+            return;
+        };
+        // Alone, so that no checkout makes a folder meanwhile.
+        if !above.lock(true, true).unwrap_or(false) {
+            return;
+        }
+        let left: Vec<(String, paths::Dir)> = above
+            .names(MAX_CHECKOUTS)
+            .into_iter()
+            .filter_map(|name| {
+                let dir = above.at(&name).ok()?;
+                dir.lock(true, false).ok()?.then_some((name, dir))
+            })
+            .collect();
+        let _ = above.unlock();
+        for (name, dir) in left {
+            let staged = self.seeds_dir.join(CHECKOUTS).join(&name);
+            let branch = dir
+                .read_plain(MADE_BRANCH, MAX_POINTER)
+                .ok()
+                .map(|text| text.trim_end().to_string())
+                .filter(|branch| valid_branch(branch));
+            for entry in dir.names(MAX_CHECKOUTS) {
+                if entry == MADE_BRANCH {
+                    continue;
+                }
+                let at = staged.join(&entry);
+                let Ok(bare) = self.bare_of(&at) else {
+                    continue;
+                };
+                let at_arg = at.to_string_lossy().to_string();
+                let removed = self
+                    .git
+                    .try_bare(
+                        &bare,
+                        &["worktree", "remove", "--force", "--force", &at_arg],
+                    )
+                    .is_ok_and(|done| done.ok);
+                if let (true, Some(branch)) = (removed, &branch) {
+                    let _ = self.git.try_bare(&bare, &["branch", "-D", "--", branch]);
+                }
+            }
+            let _ = above.remove_all(&name);
+        }
+    }
+
+    /// The bare repo of this nucleus that keeps the worktree at `at`, as
+    /// its `.git` file names it: `<bare>/worktrees/<id>`, in `.repos`.
+    fn bare_of(&self, at: &Path) -> Result<PathBuf> {
+        let file = at.join(".git");
+        let text = paths::read_plain(&file, MAX_POINTER)?;
+        let named = text
+            .trim_end_matches(['\n', '\r'])
+            .strip_prefix("gitdir: ")
+            .ok_or_else(|| anyhow!("{} names no git folder", file.display()))?;
+        let admin = at.join(named).canonicalize()?;
+        let bare = admin
+            .parent()
+            .filter(|kept| kept.file_name().is_some_and(|name| name == "worktrees"))
+            .and_then(Path::parent)
+            .ok_or_else(|| anyhow!("{} is not a worktree's record", admin.display()))?;
+        if !bare.starts_with(self.repos_dir.canonicalize()?) {
+            bail!("{} is not a repo of this nucleus", bare.display());
+        }
+        Ok(bare.to_path_buf())
     }
 
     /// Remember GitHub's answers in `file`, so that counting unsaved work on
@@ -565,7 +739,7 @@ impl Workspace {
         {
             let path = entry.path();
             let file = entry.file_name().to_string_lossy().to_string();
-            let Some(name) = file.strip_suffix(".git") else {
+            let Some(name) = file.strip_suffix(".git").filter(|name| valid_name(name)) else {
                 continue;
             };
             if !self.listed(&path)? {
@@ -831,6 +1005,9 @@ impl Workspace {
         };
         let mut found: Vec<(String, PathBuf)> = entries
             .flatten()
+            // A link here leads to a folder that is not this nucleus's to
+            // speak for or clean up, another session's say.
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
             .filter(|entry| entry.path().join(MANIFEST).is_file())
             .map(|entry| {
                 (
@@ -847,6 +1024,7 @@ impl Workspace {
     /// drops every such record in a repo, so a repo that also holds a
     /// worktree that is not this nucleus's own is not pruned at all.
     pub fn prune_worktrees(&self) -> Result<()> {
+        self.sweep_checkouts();
         for item in self.available()? {
             if self.holds_only_its_own(&item.bare) {
                 let _ = self.git.try_bare(&item.bare, &["worktree", "prune"]);
@@ -1035,13 +1213,57 @@ impl Workspace {
         Ok(resolved)
     }
 
-    fn copy_includes(&self, repo: &str, child: &Path) -> Result<()> {
-        let include = child.join(".worktreeinclude");
-        let seed_root = self.seeds_dir.join(repo);
-        if !include.is_file() || !seed_root.is_dir() {
-            return Ok(());
+    /// Where the seeds for a repo are: `.seeds/<owner>/<name>/`, by its
+    /// owner as its label has it (`_` for a repo with none), so a repo of
+    /// the same name from another owner never gets them. A nucleus seeded
+    /// before that has `.seeds/<name>/`, which is still used, but only
+    /// while this nucleus has no other repo of that name and no owner
+    /// folder of that name, so that it can be meant for no other.
+    fn seed_root(&self, item: &Available) -> Result<Option<PathBuf>> {
+        // A label read from a remote's address is a key only when it is a
+        // name an owner folder and a repo folder may have.
+        let (owner, name) = item
+            .label
+            .split_once('/')
+            .filter(|(owner, name)| layout::valid_owner(owner) && valid_name(name))
+            .unwrap_or((layout::NO_OWNER, item.repo.as_str()));
+        let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+        let keyed = self.seeds_dir.join(owner).join(name);
+        if real_dir(&keyed) {
+            return Ok(Some(keyed));
         }
-        for raw in fs::read_to_string(&include)?.lines() {
+        let flat = self.seeds_dir.join(&item.repo);
+        if !real_dir(&flat) {
+            return Ok(None);
+        }
+        let available = self.available()?;
+        let same_name = available
+            .iter()
+            .filter(|other| other.repo.eq_ignore_ascii_case(&item.repo))
+            .count();
+        let an_owner = available.iter().any(|other| {
+            other
+                .label
+                .split_once('/')
+                .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&item.repo))
+        });
+        Ok((same_name == 1 && !an_owner).then_some(flat))
+    }
+
+    /// Copy into a new worktree the seed files its repository's committed
+    /// `.worktreeinclude` lists. A seed that would land through a link the
+    /// repository commits is not copied, and is said so.
+    fn copy_includes(&self, item: &Available, child: &Path) -> Result<()> {
+        let Some(seed_root) = self.seed_root(item)? else {
+            return Ok(());
+        };
+        // The repository's own file: not through a link, and not without end.
+        let Ok(include) = paths::read_plain(&child.join(WORKTREE_INCLUDE), MAX_INCLUDE) else {
+            return Ok(());
+        };
+        let worktree = paths::Dir::open(child, false)
+            .with_context(|| format!("opening {}", child.display()))?;
+        for raw in include.lines() {
             let pattern = raw.trim();
             let escapes = Path::new(pattern)
                 .components()
@@ -1057,7 +1279,33 @@ impl Workspace {
             );
             for source in glob::glob(&full)?.flatten() {
                 let relative = source.strip_prefix(&seed_root)?;
-                copy_tree(&source, &child.join(relative))?;
+                // A name that is not text skips the whole seed.
+                let Some(parts) = relative
+                    .components()
+                    .map(|part| match part {
+                        Component::Normal(part) => part.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<&str>>>()
+                else {
+                    continue;
+                };
+                let Some((name, above)) = parts.split_last() else {
+                    continue;
+                };
+                let copied = above
+                    .iter()
+                    .try_fold(None::<paths::Dir>, |at, part| {
+                        at.as_ref()
+                            .unwrap_or(&worktree)
+                            .at_or_make(part, 0o777)
+                            .map(Some)
+                    })
+                    .map_err(anyhow::Error::from)
+                    .and_then(|at| copy_seed(&source, at.as_ref().unwrap_or(&worktree), name));
+                if let Err(error) = copied {
+                    eprintln!("nucleate: {} not seeded: {error:#}", relative.display());
+                }
             }
         }
         Ok(())
@@ -1083,7 +1331,7 @@ impl Workspace {
             }));
         }
         let child = session.join(&item.repo);
-        if child.exists() {
+        if held.look(&item.repo).is_ok() {
             bail!(
                 "{} already exists but is not in the manifest",
                 child.display()
@@ -1109,33 +1357,34 @@ impl Workspace {
                 .try_bare(&item.bare, &["show-ref", "--verify", "-q", &reference])?
                 .ok)
         };
-        let child_arg = child.to_string_lossy().to_string();
-        if has(format!("refs/heads/{branch}"))? {
-            self.git
-                .bare(&item.bare, &["worktree", "add", &child_arg, &branch])?;
+        let upstream = format!("origin/{branch}");
+        let start = format!("origin/{default}");
+        let (before, after): (Vec<&str>, Vec<&str>) = if has(format!("refs/heads/{branch}"))? {
+            (vec![], vec![&branch])
         } else if has(format!("refs/remotes/origin/{branch}"))? {
-            let upstream = format!("origin/{branch}");
-            self.git.bare(
-                &item.bare,
-                &[
-                    "worktree", "add", "-b", &branch, "--track", &child_arg, &upstream,
-                ],
-            )?;
+            (vec!["-b", &branch, "--track"], vec![&upstream])
         } else {
-            let start = format!("origin/{default}");
-            self.git.bare(
-                &item.bare,
-                &["worktree", "add", "-b", &branch, &child_arg, &start],
-            )?;
-        }
-        self.copy_includes(&item.repo, &child)?;
+            (vec!["-b", &branch], vec![&start])
+        };
+        let base = self.check_out(
+            &item.bare,
+            &held,
+            &item.repo,
+            &child,
+            &before,
+            &after,
+            |at| {
+                self.copy_includes(&item, at)?;
+                self.git.tree(at, &["rev-parse", "HEAD"])
+            },
+        )?;
 
         let info = RepoInfo {
             label: item.label.clone(),
             bare: item.bare.clone(),
             path: child.clone(),
             branch,
-            base: self.git.tree(&child, &["rev-parse", "HEAD"])?,
+            base,
         };
         manifest.repos.insert(item.repo.clone(), info.clone());
         Self::save_manifest(&held, &manifest)?;
@@ -1407,10 +1656,12 @@ impl Workspace {
             let contains = self
                 .git
                 .try_bare(&info.bare, &["branch", "-r", "--contains", &tip.stdout])?;
-            if !contains.stdout.is_empty() || self.merged(&info.bare, &tip.stdout) {
+            // The manifest names the branch, and the session wrote it.
+            let deletable = valid_branch(&info.branch);
+            if deletable && (!contains.stdout.is_empty() || self.merged(&info.bare, &tip.stdout)) {
                 let _ = self
                     .git
-                    .try_bare(&info.bare, &["branch", "-D", &info.branch]);
+                    .try_bare(&info.bare, &["branch", "-D", "--", &info.branch]);
             }
         }
         Ok(())
@@ -1452,7 +1703,10 @@ impl Workspace {
     /// whose folder is gone is listed as it is; a link among the subagents'
     /// is not listed, and removing the session removes only the link.
     pub fn session_worktrees(&self, session: &Path) -> Result<Vec<(String, RepoInfo)>> {
-        let manifest = Self::load_manifest(session)?;
+        // A folder directly in this nucleus's `.worktrees`, not a link to
+        // another session, whose worktrees are not this one's to act on.
+        let held = self.hold_session(session)?;
+        let manifest = Self::load_manifest_in(&held, session)?;
         let session_real = session.canonicalize()?;
         let repos: Vec<(PathBuf, Available)> = self
             .available()?
@@ -1460,7 +1714,7 @@ impl Workspace {
             .filter_map(|item| Some((item.bare.canonicalize().ok()?, item)))
             .collect();
         let mut found: Vec<(String, RepoInfo)> = Vec::new();
-        for (name, info) in manifest.repos {
+        for (name, mut info) in manifest.repos {
             let here = info
                 .path
                 .parent()
@@ -1482,6 +1736,14 @@ impl Workspace {
                         bail!("{name}: its worktree is not of the repo the manifest names");
                     }
                 }
+            }
+            // Said by the label of the repo it is a worktree of, never by
+            // the one the session wrote, which could be any repo's.
+            let named = info.bare.canonicalize().ok();
+            if let Some((_, item)) = repos.iter().find(|(real, _)| Some(real) == named.as_ref()) {
+                info.label = item.label.clone();
+            } else if !info.label.eq_ignore_ascii_case(&name) {
+                info.label = String::new();
             }
             found.push((name, info));
         }
@@ -1588,9 +1850,12 @@ impl Workspace {
                 let known = match name.to_str() {
                     Some(MANIFEST) => file,
                     Some(AGENTS) => {
+                        // Read no further than the text it should hold, and
+                        // never through a link or from a pipe.
                         file && manifest.as_ref().is_some_and(|manifest| {
-                            fs::read_to_string(entry.path())
-                                .is_ok_and(|text| text == Self::agents_text(manifest))
+                            let expected = Self::agents_text(manifest);
+                            paths::read_plain(&entry.path(), expected.len() as u64)
+                                .is_ok_and(|text| text == expected)
                         })
                     }
                     Some(SUBWORKTREES) => dir,
@@ -1784,12 +2049,195 @@ impl Workspace {
             .ok_or_else(|| anyhow!("not inside a repo of the session: {}", start.display()))
     }
 
+    /// The folder subagents' worktrees go in, in the session `held`:
+    /// `.subworktrees`, made if it is not there, and refused if it is a link
+    /// or anything but a folder.
+    fn subworktrees(held: &paths::Dir) -> Result<paths::Dir> {
+        held.at_or_make(SUBWORKTREES, 0o777)
+            .with_context(|| format!("{SUBWORKTREES} is not a folder of the session"))
+    }
+
+    /// Check out a worktree of `bare` as the entry `name` of `into`, a
+    /// folder of a session held open, whose path is `path`: `git worktree
+    /// add <before> <path> <after>`. `ready` runs on the worktree before it
+    /// is in the session. An empty folder already there is used, as git
+    /// would.
+    ///
+    /// Git goes by a path, and a session can swap a folder on that path for
+    /// a link and back while git runs. So git checks out in a folder of
+    /// nucleate's own that a session cannot write, on the same volume, the
+    /// worktree is moved into the folder held open, never through a link,
+    /// and then the two files that say where it is are written.
+    #[allow(clippy::too_many_arguments)]
+    fn check_out<T>(
+        &self,
+        bare: &Path,
+        into: &paths::Dir,
+        name: &str,
+        path: &Path,
+        before: &[&str],
+        after: &[&str],
+        ready: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        match into.make_dir(name, 0o777) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error).with_context(|| format!("making {}", path.display()))
+            }
+            _ => {}
+        }
+        let made = into
+            .at(name)
+            .with_context(|| format!("{} is not a folder", path.display()))?;
+        if !made.names(1).is_empty() {
+            bail!("{} already exists", path.display());
+        }
+        self.sweep_checkouts();
+        let checked_out = match Staging::new(&self.seeds_dir, made.identity()?.0) {
+            Some(staging) => {
+                self.check_out_staged(&staging, bare, into, name, path, before, after, ready)
+            }
+            None => self.check_out_in_place(bare, into, &made, name, path, before, after, ready),
+        };
+        if checked_out.is_err() {
+            // The folder made for it, if it is still there and empty.
+            let _ = into.remove_dir(name);
+        }
+        checked_out
+    }
+
+    /// The rest of [`Workspace::check_out`], with a folder of nucleate's own
+    /// to check out in.
+    #[allow(clippy::too_many_arguments)]
+    fn check_out_staged<T>(
+        &self,
+        staging: &Staging,
+        bare: &Path,
+        into: &paths::Dir,
+        name: &str,
+        path: &Path,
+        before: &[&str],
+        after: &[&str],
+        ready: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let at = staging.path.join(name);
+        let at_arg = at.to_string_lossy().to_string();
+        let mut args = vec!["worktree", "add"];
+        args.extend(before);
+        args.push(&at_arg);
+        args.extend(after);
+        // The branch git is to make, so that a sweep after this checkout is
+        // stopped deletes it. Only with the worktree, which git makes only
+        // once the branch is made: one already there, git refuses.
+        if let Some(branch) = before
+            .iter()
+            .position(|arg| *arg == "-b")
+            .and_then(|at| before.get(at + 1))
+        {
+            staging
+                .dir
+                .create_new(MADE_BRANCH, format!("{branch}\n").as_bytes())?;
+        }
+        self.git.bare(bare, &args)?;
+        let done = (|| {
+            let admin = Self::admin_of(bare, &at)?;
+            let value = ready(&at)?;
+            // Git's record of the worktree, reached from the repos held
+            // open, never through a link. Locked while the worktree moves,
+            // so that a prune meanwhile leaves it.
+            let record = paths::Dir::beneath(&self.repos_dir.canonicalize()?, &admin)?;
+            record.replace_shared("locked", b"moving into its session\n")?;
+            let moved = (|| -> Result<()> {
+                staging
+                    .dir
+                    .rename_to(name, into, name)
+                    .with_context(|| format!("moving the worktree to {}", path.display()))?;
+                let pointer = format!("gitdir: {}\n", admin.display());
+                into.at(name)?.replace_shared(".git", pointer.as_bytes())?;
+                let back = format!("{}\n", path.join(".git").display());
+                record.replace_shared("gitdir", back.as_bytes())?;
+                Ok(())
+            })();
+            let _ = record.unlink("locked");
+            moved.map(|()| value)
+        })();
+        if done.is_err() && staging.dir.look(name).is_ok() {
+            let removed = self
+                .git
+                .try_bare(bare, &["worktree", "remove", "--force", &at_arg])
+                .is_ok_and(|done| done.ok);
+            if removed {
+                if let Ok(branch) = staging.dir.read_plain(MADE_BRANCH, MAX_POINTER) {
+                    let _ = self
+                        .git
+                        .try_bare(bare, &["branch", "-D", "--", branch.trim_end()]);
+                }
+            }
+        }
+        done
+    }
+
+    /// As [`Workspace::check_out`], for a nucleus with no `.seeds`, or one
+    /// on another volume than its sessions: git checks out at `path`, and a
+    /// worktree not in the folder `made`, held open, afterwards is removed
+    /// and refused. What git wrote through a link swapped in meanwhile
+    /// stays where it went.
+    #[allow(clippy::too_many_arguments)]
+    fn check_out_in_place<T>(
+        &self,
+        bare: &Path,
+        into: &paths::Dir,
+        made: &paths::Dir,
+        name: &str,
+        path: &Path,
+        before: &[&str],
+        after: &[&str],
+        ready: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let path_arg = path.to_string_lossy().to_string();
+        let mut args = vec!["worktree", "add"];
+        args.extend(before);
+        args.push(&path_arg);
+        args.extend(after);
+        self.git.bare(bare, &args)?;
+        let still = |now: paths::Dir| Ok(now.identity()? == made.identity()?);
+        let landed = made.look(".git").is_ok() && into.at(name).and_then(still).unwrap_or(false);
+        if !landed {
+            let _ = self
+                .git
+                .try_bare(bare, &["worktree", "remove", "--force", &path_arg]);
+            bail!("the worktree did not land inside the session");
+        }
+        ready(path)
+    }
+
+    /// The folder in `bare` that keeps the worktree at `at`, as its `.git`
+    /// file names it: `<bare>/worktrees/<id>`.
+    fn admin_of(bare: &Path, at: &Path) -> Result<PathBuf> {
+        let file = at.join(".git");
+        let text = paths::read_plain(&file, MAX_POINTER)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let named = text
+            .trim_end_matches(['\n', '\r'])
+            .strip_prefix("gitdir: ")
+            .ok_or_else(|| anyhow!("{} names no git folder", file.display()))?;
+        let admin = at.join(named).canonicalize()?;
+        let worktrees = bare.canonicalize()?.join("worktrees");
+        if admin.parent() != Some(worktrees.as_path()) {
+            bail!("git keeps the worktree outside {}", worktrees.display());
+        }
+        Ok(admin)
+    }
+
     /// `WorktreeCreate`: make the folder and return its path (the only thing printed).
     pub fn hook_create(&self, defaults: &[String]) -> Result<PathBuf> {
         let payload = Self::read_payload()?;
         let name = payload["name"]
             .as_str()
             .ok_or_else(|| anyhow!("hook payload has no name"))?;
+        // It names a folder and a branch.
+        if !valid_name(name) {
+            bail!("invalid worktree name: {name:?}");
+        }
         let cwd = match payload["cwd"].as_str() {
             Some(cwd) => PathBuf::from(cwd),
             None => std::env::current_dir()?,
@@ -1804,6 +2252,9 @@ impl Workspace {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
+            if !valid_name(&leaf) {
+                bail!("not inside a repo of the session: {}", cwd.display());
+            }
             let common = self.git.tree(
                 &top,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1812,13 +2263,18 @@ impl Workspace {
             // names a branch that does not exist, and in any other a branch
             // the session is not on.
             let start = self.git.tree(&top, &["rev-parse", "HEAD"])?;
-            let target = root.join(SUBWORKTREES).join(format!("{name}-{leaf}"));
-            fs::create_dir_all(target.parent().unwrap_or(&root))?;
+            let folder = format!("{name}-{leaf}");
+            let subs = Self::subworktrees(&self.hold_session(&root)?)?;
+            let target = root.join(SUBWORKTREES).join(&folder);
             let branch = format!("{}/{name}", self.config.branch_prefix);
-            let target_arg = target.to_string_lossy().to_string();
-            self.git.bare(
+            self.check_out(
                 Path::new(&common),
-                &["worktree", "add", "-b", &branch, &target_arg, &start],
+                &subs,
+                &folder,
+                &target,
+                &["-b", &branch],
+                &[&start],
+                |_| Ok(()),
             )?;
             return Ok(target);
         }
@@ -1866,9 +2322,10 @@ impl Workspace {
 mod tests {
     use super::{
         read_merges, remember_merge, valid_branch, valid_name, Asked, Manifest, RepoInfo, Unsaved,
-        Workspace, AGENTS, MANIFEST,
+        Workspace, AGENTS, CHECKOUTS, MADE_BRANCH, MANIFEST,
     };
     use crate::config::Config;
+    use crate::paths;
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -1912,6 +2369,149 @@ mod tests {
     }
 
     #[test]
+    fn a_label_read_from_a_remote_is_never_a_path_to_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, _) = nucleus(&root);
+        let bare = root.join(".repos").join("demo.git");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "--bare", bare.to_str().unwrap()]);
+        let bare_arg = format!("--git-dir={}", bare.display());
+        git(&[
+            &bare_arg,
+            "config",
+            "remote.origin.url",
+            "https://github.com/../x",
+        ]);
+        // Outside `.seeds`, where `.seeds/../x` leads.
+        fs::create_dir_all(root.join(".seeds")).unwrap();
+        fs::create_dir_all(root.join("x")).unwrap();
+        fs::write(root.join("x").join(".env"), "SECRET=1\n").unwrap();
+        let item = workspace
+            .available()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.repo == "demo")
+            .unwrap();
+        assert_eq!(workspace.seed_root(&item).unwrap(), None);
+    }
+
+    #[test]
+    fn a_checkout_stopped_part_way_is_swept_and_one_running_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, session) = nucleus(&root);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let upstream = root.join("upstream");
+        git(&["init", "-q", "-b", "main", upstream.to_str().unwrap()]);
+        fs::write(upstream.join("README.md"), "demo\n").unwrap();
+        let tree = format!("--git-dir={}", upstream.join(".git").display());
+        let work = format!("--work-tree={}", upstream.display());
+        git(&[&tree, &work, "add", "README.md"]);
+        git(&[&tree, &work, "commit", "-q", "-m", "first"]);
+        let bare = root.join(".repos").join("demo.git");
+        git(&[
+            "clone",
+            "-q",
+            "--bare",
+            upstream.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ]);
+        let in_bare = format!("--git-dir={}", bare.display());
+        // A local path is no remote Nucarium allows.
+        git(&[&in_bare, "remote", "remove", "origin"]);
+        let checkouts = root.join(".seeds").join(CHECKOUTS);
+
+        // A checkout stopped after git made its worktree, before the move.
+        let dead = checkouts.join(".checkout.dead");
+        fs::create_dir_all(&dead).unwrap();
+        let left = dead.join("helper-demo");
+        git(&[
+            &in_bare,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "workspace/helper",
+            left.to_str().unwrap(),
+            "main",
+        ]);
+        fs::write(dead.join(MADE_BRANCH), "workspace/helper\n").unwrap();
+        // A checkout still running, its folder locked.
+        let live = checkouts.join(".checkout.live");
+        fs::create_dir_all(&live).unwrap();
+        let running = live.join("other-demo");
+        git(&[
+            &in_bare,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "workspace/other",
+            running.to_str().unwrap(),
+            "main",
+        ]);
+        let held = paths::Dir::open(&live, false).unwrap();
+        assert!(held.lock(true, false).unwrap());
+        // A session's worktree whose folder is gone, for a prune to drop.
+        let gone = session.join("demo");
+        git(&[
+            &in_bare,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "workspace/s1",
+            gone.to_str().unwrap(),
+            "main",
+        ]);
+        fs::remove_dir_all(&gone).unwrap();
+
+        workspace.prune_worktrees().unwrap();
+
+        assert!(!dead.exists());
+        let listed = git(&[&in_bare, "worktree", "list", "--porcelain"]);
+        let has = |path: &Path| {
+            listed
+                .lines()
+                .any(|line| line == format!("worktree {}", path.display()))
+        };
+        assert!(!has(&left));
+        assert!(!has(&gone));
+        assert!(has(&running));
+        assert!(running.join("README.md").is_file());
+        let branches = git(&[&in_bare, "branch", "--list"]);
+        assert!(!branches.contains("workspace/helper"));
+        assert!(branches.contains("workspace/other"));
+    }
+
+    #[test]
     fn a_manifest_and_its_agents_file_are_never_written_through_a_link() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1951,9 +2551,28 @@ mod tests {
             fs::read_to_string(session.join(AGENTS)).unwrap(),
             Workspace::agents_text(&written)
         );
-        // Nothing of the write is left behind.
-        assert!(!session.join(format!(".{MANIFEST}.{pid}.tmp")).exists());
-        assert!(!session.join(format!(".{AGENTS}.{pid}.tmp")).exists());
+        // Nothing of the write is left behind, and the links planted where
+        // a temporary file might have gone are left as they were.
+        let mut left: Vec<String> = fs::read_dir(&session)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        let planted = [
+            format!("{MANIFEST}.tmp"),
+            format!(".{MANIFEST}.{pid}.tmp"),
+            format!(".{AGENTS}.{pid}.tmp"),
+        ];
+        let mut expected: Vec<String> = [AGENTS.to_string(), MANIFEST.to_string()]
+            .into_iter()
+            .chain(planted.iter().cloned())
+            .collect();
+        expected.sort();
+        assert_eq!(left, expected);
+        for name in planted {
+            let meta = fs::symlink_metadata(session.join(name)).unwrap();
+            assert!(meta.file_type().is_symlink());
+        }
     }
 
     #[test]

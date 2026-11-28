@@ -56,7 +56,9 @@ Everything lives under one workspace root:
     .workspace.json        the session's manifest
     AGENTS.md              a note for the agent, listing the session's repos
     <repo>/                a linked worktree on branch workspace/<session>
-  .seeds/<repo>/           untracked files to copy into new worktrees
+  .seeds/<owner>/<repo>/   untracked files to copy into new worktrees
+  .seeds/_/<repo>/         the same, for a repo with no GitHub owner
+  .seeds/.checkouts/       where a new worktree is checked out before it moves to its session
 ```
 
 Create a nucleus and make a repository available:
@@ -217,8 +219,17 @@ branch_prefix = "workspace"
 A custom worktree hook replaces Claude Code's own `.worktreeinclude` handling,
 and a bare repository has no working files to copy from. So `nucleate` copies
 files matching the repo's committed `.worktreeinclude` from
-`<root>/.seeds/<repo>/`, which only you populate (an `.env`, say). No seed, no
+`<root>/.seeds/<owner>/<repo>/` (`_` for the owner of a repo cloned from
+anywhere but GitHub), which only you populate (an `.env`, say). No seed, no
 copy, no error.
+
+Seeds in `<root>/.seeds/<repo>/`, from before owner folders, are still copied,
+but only while the nucleus has one repo of that name. Move them to the owner's
+folder.
+
+A seed is never written through a link the repository commits: a committed
+link where a seed file goes is replaced by the file, and a seed whose folder is
+a committed link is not copied.
 
 ## With Claude Code
 
@@ -441,7 +452,7 @@ target = "hosted"
 # setup_dir = "/var/lib/nucarium/environments"
 
 # Whether the box runs what Watch asks it to do with a session folder, Push
-# and Clean up (see Worktrees in Watch). Off unless set: each is refused.
+# and Clean up (see Worktrees in Watch). Off unless set: none is taken or run.
 worktree_actions = false
 
 # Whether each session's name is sent to Watch (see Session names). Off

@@ -31,7 +31,7 @@ use crate::workspace::{GitHub, RepoInfo, Unsaved, Workspace};
 use crate::{driver, git, paths, usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -513,17 +513,26 @@ fn remember_started(state_dir: &Path, id: &str, now: SystemTime) -> anyhow::Resu
 
 /// Write down the actions Watch has just sent, each once: one that has been
 /// started, or is already waiting, is passed over, and so is one for an
-/// environment this box does not have. Only the daemon's loop calls this,
-/// and it runs nothing.
+/// environment this box does not have. Watch has at most one action under
+/// way for a folder, and a report tells of at most [`MAX_FOLDERS`] folders
+/// an environment, so of one answer no more than that is taken: one action
+/// a folder, the first, and [`MAX_FOLDERS`] folders an environment. With
+/// actions off nothing is taken, and nothing is written. Only the daemon's
+/// loop calls this, and it runs nothing.
 pub fn take(settings: &Settings, actions: &[Action], now: SystemTime) {
-    if actions.is_empty() {
+    if actions.is_empty() || !settings.worktree_actions {
         return;
     }
     // Taken even when the record cannot be read: the thread that runs them
     // then refuses each, and runs none.
     let started = read_started(&settings.state_dir).unwrap_or_default();
+    let mut folders: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for action in actions.iter().filter(|action| action.valid()) {
         if started.contains_key(&action.id) || settings.environment(&action.env_id).is_none() {
+            continue;
+        }
+        let taken = folders.entry(action.env_id.as_str()).or_default();
+        if taken.len() >= MAX_FOLDERS || !taken.insert(action.folder.as_str()) {
             continue;
         }
         let file = queue_dir(&settings.state_dir).join(format!("{}.json", action.id));
@@ -1388,7 +1397,10 @@ fn run(
             Kind::CleanUp => ended(Outcome::Done, "It was already cleaned up."),
         };
     }
-    if Workspace::load_manifest(&path).is_err() {
+    // A link in `.worktrees` leads to a folder that is not this one, another
+    // session's say, and nothing is done to it.
+    let a_folder = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    if !a_folder || Workspace::load_manifest(&path).is_err() {
         return ended(Outcome::Refused, "It is not a session folder.");
     }
     let Ok(worktrees) = worktrees_of(&workspace, &path) else {

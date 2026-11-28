@@ -218,26 +218,90 @@ fn a_watch_that_takes_worktrees_is_sent_them_and_one_that_does_not_is_not() {
 }
 
 #[test]
-fn with_actions_off_a_push_and_a_clean_up_are_refused_and_nothing_changes() {
+fn with_actions_off_nothing_is_taken_written_or_run() {
     let rig = Rig::new();
     let worktree = rig.session("fix-login");
     commit(&worktree, "a.txt");
     fs::write(worktree.join("notes.txt"), "only here\n").unwrap();
     let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let (mock, actions) = watch(true);
+    rig.sign_in(&mock.url);
     for (id, kind, discard) in [
         ("wta_0000000000000001", "push", false),
         ("wta_0000000000000002", "clean_up", true),
     ] {
         let mut asked = action("fix-login", kind, discard);
         asked["id"] = json!(id);
-        let result = act(&rig, asked);
-        assert_eq!(result["outcome"], "refused", "{kind}");
-        assert_eq!(result["detail"], "Actions are off on this box.", "{kind}");
+        actions.lock().unwrap().push(asked);
     }
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    assert_eq!(run_actions(&rig), 0);
+    beats.beat();
+    assert_eq!(results(&mock), Vec::<Value>::new());
+    let actions_dir = rig.home.state_dir().join("worktree-actions");
+    let files: Vec<_> = walk(&actions_dir);
+    assert_eq!(files, Vec::<std::path::PathBuf>::new());
     assert!(worktree.join("notes.txt").is_file());
     assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
     assert!(git(&rig.upstream, &["branch", "--list", "workspace/*"]).is_empty());
-    assert!(git(&rig.upstream, &["for-each-ref", "refs/wip"]).is_empty());
+}
+
+/// Every file under a folder, if it is there.
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(walk(&entry.path()));
+        } else {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+#[test]
+fn an_action_taken_before_actions_were_turned_off_is_refused_unrun() {
+    let rig = rig();
+    let worktree = rig.session("fix-login");
+    commit(&worktree, "a.txt");
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let (mock, actions) = watch(false);
+    rig.sign_in(&mock.url);
+    actions
+        .lock()
+        .unwrap()
+        .push(action("fix-login", "push", false));
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    rig.configure("");
+    assert_eq!(run_actions(&rig), 1);
+    // A daemon started on the new config tells Watch what became of it.
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    beats.beat();
+    let carried = results(&mock);
+    assert_eq!(carried.len(), 1, "{carried:?}");
+    assert_eq!(carried[0]["outcome"], "refused");
+    assert_eq!(carried[0]["detail"], "Actions are off on this box.");
+    assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
+    assert!(git(&rig.upstream, &["branch", "--list", "workspace/*"]).is_empty());
+}
+
+#[test]
+fn of_one_answer_one_action_a_folder_is_taken_and_no_more_folders_than_a_report_holds() {
+    let rig = rig();
+    let mut asked: Vec<worktrees::Action> = Vec::new();
+    for n in 0..(worktrees::MAX_FOLDERS + 50) {
+        for kind in ["push", "clean_up"] {
+            let mut one = action(&format!("folder-{n}"), kind, false);
+            one["id"] = json!(format!("wta_{:016}", asked.len()));
+            asked.push(serde_json::from_value(one).unwrap());
+        }
+    }
+    worktrees::take(&rig.settings(), &asked, SystemTime::now());
+    let queued = walk(&rig.home.state_dir().join("worktree-actions").join("queue"));
+    assert_eq!(queued.len(), worktrees::MAX_FOLDERS);
 }
 
 #[test]
@@ -422,6 +486,9 @@ fn nothing_runs_while_the_record_of_started_actions_cannot_be_read_and_watch_hea
     fs::write(&started, "{ not json").unwrap();
     assert_eq!(run_actions(&rig), 0);
     assert!(git(&rig.upstream, &["branch", "--list", "workspace/*"]).is_empty());
+    // A daemon started on the new config tells Watch what became of it.
+    let mut beats = Beats::new(&rig);
+    beats.beat();
     beats.beat();
     let carried = results(&mock);
     assert_eq!(carried.len(), 1, "{carried:?}");
@@ -564,6 +631,57 @@ fn a_result_the_box_cannot_read_is_sent_as_lost_and_then_forgotten() {
     assert_eq!(carried[0]["outcome"], "failed");
     assert_eq!(carried[0]["detail"], "The box lost this action's result.");
     assert_eq!(fs::read_dir(&results_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn a_link_to_another_session_is_not_a_folder_and_is_never_cleaned_up() {
+    let rig = rig();
+    let worktree = rig.session("fix-login");
+    let sessions = rig.root.join(".worktrees");
+    std::os::unix::fs::symlink(sessions.join("fix-login"), sessions.join("alias")).unwrap();
+    // Reported once, under its own name.
+    count(&rig);
+    let taking = common::gate::watch_taking(&["worktrees"]);
+    rig.sign_in(&taking.url);
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    beats.beat();
+    let said = heartbeats(&taking).pop().unwrap();
+    let folders: Vec<&str> = said["environments"][0]["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| folder["folder"].as_str().unwrap())
+        .collect();
+    assert_eq!(folders, ["fix-login"]);
+    // Clean up of the link leaves the session it leads to.
+    let result = act(&rig, action("alias", "clean_up", false));
+    assert_eq!(result["outcome"], "refused");
+    assert_eq!(result["detail"], "It is not a session folder.");
+    assert!(worktree.is_dir());
+    assert!(sessions.join("fix-login/.workspace.json").is_file());
+}
+
+#[test]
+fn a_repo_is_reported_by_the_label_of_the_repo_it_is_a_worktree_of() {
+    let rig = Rig::new();
+    rig.session("fix-login");
+    // The session writes its own manifest, and claims another repo's name.
+    let manifest = rig.root.join(".worktrees/fix-login/.workspace.json");
+    let mut written: Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    written["repos"]["web"]["label"] = json!("victim/payroll");
+    fs::write(&manifest, written.to_string()).unwrap();
+    count(&rig);
+    let taking = common::gate::watch_taking(&["worktrees"]);
+    rig.sign_in(&taking.url);
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    beats.beat();
+    let said = heartbeats(&taking).pop().unwrap();
+    assert_eq!(
+        said["environments"][0]["worktrees"][0]["repos"][0]["repo"],
+        "web"
+    );
 }
 
 /// Whether a process works in a folder is read from /proc, so a folder can
