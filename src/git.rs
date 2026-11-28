@@ -1272,8 +1272,11 @@ impl Guarded {
     /// every file it brings in, at any depth ([`UserConfig`]).
     fn user_config(&self) -> &UserConfig {
         self.user_config.get_or_init(|| {
-            let global = Path::new("/").join(&self.global);
-            let Ok(global) = global.canonicalize() else {
+            // Each file is followed by its path as git reaches it, which is
+            // where git finds a relative include from; resolved, it is only
+            // compared.
+            let reached = Path::new("/").join(&self.global);
+            let Ok(global) = reached.canonicalize() else {
                 return UserConfig::default();
             };
             let home = self
@@ -1285,19 +1288,23 @@ impl Guarded {
             let mut by_state = std::collections::BTreeSet::new();
             let mut proxied = std::collections::BTreeSet::new();
             let mut doubt = false;
-            // Each file, and whether it is reached by way of a condition a
-            // repository's state decides.
-            let mut next = vec![(global.clone(), false, 0)];
+            // Each file as reached, and whether it is reached by way of a
+            // condition a repository's state decides.
+            let mut next = vec![(reached, false, 0)];
             let mut seen = std::collections::BTreeSet::new();
             while let Some((file, stated, depth)) = next.pop() {
                 if !seen.insert((file.clone(), stated)) || seen.len() > MAX_INCLUDED {
                     doubt |= seen.len() > MAX_INCLUDED;
                     continue;
                 }
+                let Ok(resolved) = file.canonicalize() else {
+                    doubt |= stated;
+                    continue;
+                };
                 if stated {
-                    by_state.insert(file.clone());
+                    by_state.insert(resolved);
                 } else {
-                    by_place.insert(file.clone());
+                    by_place.insert(resolved);
                 }
                 let read = self.read_user_file(&file, home.as_deref());
                 proxied.extend(read.proxied);
@@ -1367,19 +1374,18 @@ impl Guarded {
                 }
                 _ => continue,
             };
+            // A relative path is from the folder `file` is in as reached,
+            // not as resolved, as git takes it.
             let named = match value.strip_prefix("~/") {
                 Some(rest) => home.map(|home| home.join(rest)),
                 None if value.starts_with('~') || value.starts_with("%(") => None,
                 None => Some(file.parent().unwrap_or(Path::new("/")).join(value)),
             };
-            let target = match named {
-                Some(named) => match named.canonicalize() {
-                    Ok(target) => Some(target),
-                    // Not there: git brings in nothing from it.
-                    Err(_) => continue,
-                },
-                None => None,
-            };
+            // One that is not there brings in nothing now. Where a condition
+            // a repository's state decides names it, it is taken for one
+            // whose destination is not known: what is there by the time git
+            // reads it is not.
+            let target = named.filter(|named| named.canonicalize().is_ok());
             found.includes.push((condition, target));
         }
         found
@@ -1783,8 +1789,8 @@ struct UserConfig {
     /// one that an `includeIf` of any other kind brings in, even by way of
     /// others: `onbranch:` and `hasconfig:` hold by the branch a repository
     /// is on and the remotes its config names, which a session can set.
-    /// Nor, when where one such would lead is not known, any but the global
-    /// config itself.
+    /// Nor, when where one such would lead is not known or is not there,
+    /// any but the global config itself.
     pinned_from: std::collections::BTreeSet<PathBuf>,
     /// Each address any of them names a proxy for, `http.<address>.proxy`,
     /// whatever brings the file in.
@@ -1794,9 +1800,9 @@ struct UserConfig {
 /// What one file of the user's config holds.
 #[derive(Debug, Default)]
 struct UserFile {
-    /// Each include's condition, if it has one, and the file it names,
-    /// resolved, if that is there. Nothing for one where it would lead is
-    /// not known.
+    /// Each include's condition, if it has one, and the file it names, as
+    /// git reaches it, if that is there. Nothing for one where it would
+    /// lead is not known, or that is not there.
     includes: Vec<(Option<String>, Option<PathBuf>)>,
     /// Each address it names a proxy for.
     proxied: Vec<String>,
@@ -3609,6 +3615,68 @@ mod tests {
                 "{condition} {file}: the repo chose the ssh"
             );
         }
+    }
+
+    #[test]
+    fn a_global_config_reached_through_a_link_brings_in_what_git_brings_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (bare, guarded) = nucleus(&root, "https://elsewhere.example/web.git");
+        plain_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/chosen"]);
+        let marker = root.join("the-users-ssh-ran");
+        let ssh = root.join("users-ssh");
+        std::fs::write(
+            &ssh,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        // The user's config is a link in `home` to a file in `dots`. Git
+        // finds what it names from where it is reached, in `home`.
+        let (home, dots) = (root.join("home"), root.join("dots"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dots).unwrap();
+        let global = home.join(".gitconfig");
+        std::os::unix::fs::symlink(dots.join("gitconfig"), &global).unwrap();
+        let uses_ssh = |file: &Path| {
+            std::fs::write(file, format!("[core]\n\tsshCommand = {}\n", ssh.display())).unwrap()
+        };
+        let ran = |config: &str| {
+            std::fs::write(dots.join("gitconfig"), config).unwrap();
+            let _ = std::fs::remove_file(&marker);
+            let mut enforcing = guarded(Vetting::Enforce);
+            enforcing.global = global.clone();
+            let listed = Git::Guarded(enforcing)
+                .try_bare(&bare, &["ls-remote", "ssh://example.invalid/web.git"])
+                .unwrap();
+            assert!(!listed.ok);
+            marker.exists()
+        };
+
+        // Brought in by the branch: `home/chosen.cfg`, the same file as
+        // `dots/always.cfg`, which `dots/gitconfig` would bring in always.
+        uses_ssh(&dots.join("always.cfg"));
+        std::fs::write(dots.join("chosen.cfg"), "").unwrap();
+        std::os::unix::fs::symlink(dots.join("always.cfg"), home.join("chosen.cfg")).unwrap();
+        assert!(
+            !ran("[include]\n\tpath = always.cfg\n[includeIf \"onbranch:chosen\"]\n\tpath = chosen.cfg\n"),
+            "the repo's branch chose the ssh"
+        );
+
+        // Brought in always, from where git finds it.
+        uses_ssh(&home.join("mine.cfg"));
+        assert!(
+            ran("[include]\n\tpath = mine.cfg\n"),
+            "the user's own ssh was not used"
+        );
+
+        // Where a branch's include leads is not known: only the global file
+        // itself is taken.
+        assert!(
+            !ran("[include]\n\tpath = mine.cfg\n[includeIf \"onbranch:chosen\"]\n\tpath = gone.cfg\n"),
+            "the user's ssh was used beside an include no one can see"
+        );
     }
 
     #[test]

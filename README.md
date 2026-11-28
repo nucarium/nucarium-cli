@@ -1601,7 +1601,9 @@ there:
   in, such as `onbranch:` or `hasconfig:`, which hold by what a session can
   set (or git's defaults), and empties git's list of credential helpers before putting back
   the ones your global config names for it. A repo's
-  own settings for these never count, even if git reads them.
+  own settings for these never count, even if git reads them. When a file
+  one of those other kinds names is not there, or where it is cannot be
+  told, only the values in your global config file itself are given.
 - It starts git with none of its caller's environment but `PATH`, `HOME`,
   `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`,
   `XDG_CONFIG_HOME`, `SSH_AUTH_SOCK`, `GNUPGHOME`, the proxy variables
