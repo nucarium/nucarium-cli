@@ -129,10 +129,15 @@ fn kill_group(id: u32, leads: bool) {
     }
 }
 
-/// Stop a child and everything in its process group. Only ever called for a
-/// child that has not been waited for, so the id is still this program's.
+/// Stop a child and everything in its process group, if it is still on the
+/// list of live ones. One that is not has been reaped, and its id may be
+/// another process's by now: nothing is sent to it. The list is held from
+/// the look to the signal, so the child is not reaped in between.
 fn stop(child: &mut Child) {
-    let leads = live().get(&child.id()).copied().unwrap_or(false);
+    let started = live();
+    let Some(leads) = started.get(&child.id()).copied() else {
+        return;
+    };
     kill_group(child.id(), leads);
     let _ = child.kill();
 }
@@ -227,6 +232,8 @@ fn reap(child: &mut Child, late: &AtomicBool, deadline: Instant) -> Result<ExitS
     loop {
         match exited(child) {
             Ok(Some(status)) if !late => return Ok(status),
+            // Gone already, and reaped: its id is no longer this program's.
+            Ok(Some(_)) => return Err(Failure::Late),
             Ok(None) if !late && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -711,6 +718,20 @@ mod tests {
             .unwrap();
         // SAFETY: `kill` takes no pointers; signal 0 only asks.
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "it is still running");
+    }
+
+    #[test]
+    fn a_child_off_the_live_list_is_never_signalled() {
+        // A child whose id has left the list, as it does once it is reaped:
+        // its id may be another process's by now, so stopping it sends
+        // nothing.
+        let mut child = spawn(&mut sh("exec sleep 30"), Stdio::null()).unwrap();
+        live().remove(&child.id());
+        stop(&mut child);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(matches!(child.try_wait(), Ok(None)), "it was signalled");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
