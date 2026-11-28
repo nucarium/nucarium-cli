@@ -11,13 +11,99 @@
 use super::answer::Word;
 use crate::git::{Git, Output, Remote};
 use anyhow::Result;
+use std::cell::RefCell;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a fetch or a push the daemon makes on its own schedule may
 /// take: a remote that never answers holds up no other repository's for
 /// longer.
 pub const LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// How long the transfers of one housekeeping job over one environment may
+/// take in all, however many repositories it has.
+pub const JOB_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// The time the transfers made on this thread have left, and the hosts
+/// that ran out of time in it, which are not tried again in it.
+struct Budget {
+    until: Instant,
+    given_up: Vec<String>,
+}
+
+thread_local! {
+    static BUDGET: RefCell<Option<Budget>> = const { RefCell::new(None) };
+}
+
+/// While this lives, the transfers made on its thread share one time
+/// ([`budget`]).
+pub struct Budgeted(());
+
+impl Drop for Budgeted {
+    fn drop(&mut self) {
+        BUDGET.with(|budget| *budget.borrow_mut() = None);
+    }
+}
+
+/// Give the transfers made on this thread from now until the value
+/// returned is dropped `total` in all. One that would start after that does
+/// not start, and comes back timed out; so does one to a host that has
+/// already run out of time in it.
+pub fn budget(total: Duration) -> Budgeted {
+    BUDGET.with(|budget| {
+        *budget.borrow_mut() = Some(Budget {
+            until: Instant::now() + total,
+            given_up: Vec::new(),
+        })
+    });
+    Budgeted(())
+}
+
+/// How long a transfer to `remote` may take now: `within`, or less, what is
+/// left of the budget. Nothing when it is not to be tried.
+fn allowance(remote: &Remote, within: Duration) -> Option<Duration> {
+    BUDGET.with(|budget| {
+        let budget = budget.borrow();
+        let Some(budget) = budget.as_ref() else {
+            return Some(within);
+        };
+        if host(remote).is_some_and(|host| budget.given_up.contains(&host)) {
+            return None;
+        }
+        let left = budget.until.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then(|| within.min(left))
+    })
+}
+
+/// Note a transfer to `remote` that ran out of time.
+fn note(remote: &Remote, out: &Output) {
+    if out.ok || out.stderr != crate::git::TIMED_OUT {
+        return;
+    }
+    let Some(host) = host(remote) else {
+        return;
+    };
+    BUDGET.with(|budget| {
+        if let Some(budget) = budget.borrow_mut().as_mut() {
+            budget.given_up.push(host);
+        }
+    });
+}
+
+fn host(remote: &Remote) -> Option<String> {
+    match remote {
+        Remote::Origin => None,
+        Remote::At(url) => crate::git::host_of_remote(url),
+    }
+}
+
+fn timed_out() -> Output {
+    Output {
+        ok: false,
+        stdout: String::new(),
+        stderr: crate::git::TIMED_OUT.to_string(),
+    }
+}
 
 /// Where every branch of the remote is kept.
 pub const BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
@@ -46,6 +132,9 @@ pub fn fetch_all(git: &Git, bare: &Path, within: Duration) -> Result<Output> {
             })
         }
     };
+    let Some(within) = allowance(&remote, within) else {
+        return Ok(timed_out());
+    };
     let fetched = git.try_bare_within(
         bare,
         &[
@@ -58,6 +147,7 @@ pub fn fetch_all(git: &Git, bare: &Path, within: Duration) -> Result<Output> {
         ],
         within,
     )?;
+    note(&remote, &fetched);
     if fetched.ok {
         set_head(git, bare, &remote);
     }
@@ -67,29 +157,39 @@ pub fn fetch_all(git: &Git, bare: &Path, within: Duration) -> Result<Output> {
 /// Fetch one `refspec` from the remote of the bare repo `bare`.
 pub fn fetch_one(git: &Git, bare: &Path, refspec: &str) -> Result<Output> {
     let remote = git.remote(bare)?;
-    git.try_bare(
-        bare,
-        &[
-            "fetch",
-            "-q",
-            "--no-write-fetch-head",
-            remote.arg(),
-            refspec,
-        ],
-    )
+    let args = [
+        "fetch",
+        "-q",
+        "--no-write-fetch-head",
+        remote.arg(),
+        refspec,
+    ];
+    let fetched = match BUDGET.with(|budget| budget.borrow().is_some()) {
+        false => git.try_bare(bare, &args)?,
+        true => match allowance(&remote, LIMIT) {
+            Some(within) => git.try_bare_within(bare, &args, within)?,
+            None => return Ok(timed_out()),
+        },
+    };
+    note(&remote, &fetched);
+    Ok(fetched)
 }
 
 /// Record the remote's default branch as `origin/HEAD`, as `git remote
 /// set-head origin --auto` does, from `remote`: the remote's own answer,
 /// and only a branch already fetched. Nothing changes when it gives none.
 pub fn set_head(git: &Git, bare: &Path, remote: &Remote) {
+    let Some(within) = allowance(remote, LIMIT) else {
+        return;
+    };
     let Ok(listed) = git.try_bare_within(
         bare,
         &["ls-remote", "--symref", remote.arg(), "HEAD"],
-        LIMIT,
+        within,
     ) else {
         return;
     };
+    note(remote, &listed);
     let branch = listed.stdout.lines().find_map(|line| {
         line.strip_prefix("ref: refs/heads/")?
             .strip_suffix("\tHEAD")
@@ -114,21 +214,99 @@ pub fn set_head(git: &Git, bare: &Path, remote: &Remote) {
 /// a [`Word`] or a sentence of its own. `args` name the remote `origin`;
 /// guarded on the host, the push goes to the remote kept for the repo,
 /// whatever its config says.
+///
+/// It goes there as a remote named for this push alone, with a name no
+/// one could guess: a session can add settings to the repo's config, for
+/// `origin` or any name it could know, between the check and git reading
+/// it, and an added push address would be pushed to as well. The push
+/// still moves `origin`'s remote-tracking branches, and `-u` still makes
+/// the branch track `origin`.
 pub fn push(git: &Git, worktree: &Path, args: &[&str], within: Option<Duration>) -> Result<Output> {
-    let pushurl = match git.remote_of_tree(worktree)? {
-        Remote::Origin => None,
-        Remote::At(url) => Some(format!("remote.origin.pushurl={url}")),
+    let remote = git.remote_of_tree(worktree)?;
+    let budgeted = BUDGET.with(|budget| budget.borrow().is_some());
+    let within = match (within, budgeted) {
+        (within, false) => within,
+        (within, true) => match allowance(&remote, within.unwrap_or(LIMIT)) {
+            Some(left) => Some(left),
+            None => return Ok(timed_out()),
+        },
     };
-    let mut all = Vec::new();
-    if let Some(pushurl) = &pushurl {
-        all.extend(["-c", pushurl.as_str()]);
+    let run = |all: &[&str]| {
+        let out = match within {
+            Some(within) => git.try_tree_within(worktree, all, within),
+            None => git.try_tree(worktree, all),
+        }?;
+        note(&remote, &out);
+        Ok::<Output, anyhow::Error>(out)
+    };
+    let url = match &remote {
+        Remote::Origin => None,
+        Remote::At(url) => Some(url.clone()),
+    };
+    let Some(url) = url else {
+        let all: Vec<&str> = std::iter::once("push")
+            .chain(args.iter().copied())
+            .collect();
+        return run(&all);
+    };
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)?;
+    let name = format!(
+        "nucleated-{}",
+        random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let url_setting = format!("remote.{name}.url={url}");
+    let fetch_setting = format!("remote.{name}.fetch={BRANCHES}");
+    let mut all = vec!["-c", &url_setting, "-c", &fetch_setting, "push"];
+    let mut upstream = false;
+    let mut named = false;
+    let mut refspecs = Vec::new();
+    for arg in args {
+        match *arg {
+            "-u" | "--set-upstream" => upstream = true,
+            "origin" if !named => {
+                named = true;
+                all.push(&name);
+            }
+            "--" => all.push(arg),
+            _ if named => {
+                refspecs.push(*arg);
+                all.push(arg);
+            }
+            _ => all.push(arg),
+        }
     }
-    all.push("push");
-    all.extend_from_slice(args);
-    match within {
-        Some(within) => git.try_tree_within(worktree, &all, within),
-        None => git.try_tree(worktree, &all),
+    let pushed = run(&all)?;
+    if pushed.ok && upstream {
+        track(git, worktree, &refspecs)?;
     }
+    Ok(pushed)
+}
+
+/// Make each branch a push of `refspecs` sent to a branch track that branch
+/// of `origin`, as `git push -u origin` does.
+fn track(git: &Git, worktree: &Path, refspecs: &[&str]) -> Result<()> {
+    for refspec in refspecs {
+        let refspec = refspec.trim_start_matches('+');
+        let Some((from, to)) = refspec.split_once(':') else {
+            continue;
+        };
+        let (Some(branch), true) = (
+            from.strip_prefix("refs/heads/"),
+            to.starts_with("refs/heads/"),
+        ) else {
+            continue;
+        };
+        git.tree(
+            worktree,
+            &["config", &format!("branch.{branch}.remote"), "origin"],
+        )?;
+        git.tree(worktree, &["config", &format!("branch.{branch}.merge"), to])?;
+    }
+    Ok(())
 }
 
 /// Why a transfer failed, from git's own words, as one fixed word.
@@ -178,6 +356,40 @@ pub fn word(stderr: &str) -> Word {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_that_ran_out_of_time_is_not_tried_again_and_nothing_starts_once_time_is_up() {
+        let dead = Remote::At("https://stuck.example/octo/web.git".into());
+        let same_host = Remote::At("git@STUCK.example:octo/api.git".into());
+        let other = Remote::At("https://github.com/octo/web.git".into());
+        // With no budget, every transfer has its own time.
+        assert_eq!(allowance(&dead, LIMIT), Some(LIMIT));
+        {
+            let _budget = budget(JOB_LIMIT);
+            assert!(allowance(&dead, LIMIT).is_some_and(|left| left <= LIMIT));
+            note(&dead, &timed_out());
+            assert_eq!(allowance(&dead, LIMIT), None);
+            assert_eq!(allowance(&same_host, LIMIT), None);
+            assert!(allowance(&other, LIMIT).is_some());
+            // A failure that is not running out of time gives up nothing.
+            note(
+                &other,
+                &Output {
+                    ok: false,
+                    stdout: String::new(),
+                    stderr: "fatal: repository not found".into(),
+                },
+            );
+            assert!(allowance(&other, LIMIT).is_some());
+        }
+        assert_eq!(allowance(&dead, LIMIT), Some(LIMIT));
+
+        let dir = tempfile::tempdir().unwrap();
+        let _budget = budget(Duration::ZERO);
+        let fetched = fetch_all(&Git::Plain, &dir.path().join("web.git"), LIMIT).unwrap();
+        assert!(!fetched.ok);
+        assert_eq!(fetched.stderr, crate::git::TIMED_OUT);
+    }
 
     #[test]
     fn a_proxy_that_will_not_go_to_github_is_told_apart_from_github_being_away() {

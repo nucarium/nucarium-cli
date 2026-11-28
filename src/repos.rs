@@ -86,6 +86,9 @@ fn config_of(environment: &Environment) -> config::Config {
 fn guarded(settings: &Settings, environment: &Environment, stopped_with_caller: bool) -> Workspace {
     let repos = (!environment.driver_owns_worktrees()).then(|| environment.root.join(".repos"));
     let mut guarded = git::Guarded::new(repos, settings.git_vetting);
+    if let Some(dir) = git::remotes_dir(&settings.path) {
+        guarded = guarded.keeping_remotes_in(dir);
+    }
     if stopped_with_caller {
         guarded = guarded.stopped_with_caller();
     }

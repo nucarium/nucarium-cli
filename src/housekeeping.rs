@@ -132,6 +132,34 @@ pub(crate) fn merges_file(state_dir: &Path) -> PathBuf {
     state_dir.join("merged.json")
 }
 
+/// Learn, once, the remote of each repository of this machine's nuclei on
+/// the host that has none kept: one made before remotes were kept, whose
+/// config names the address it was cloned from. After that, no repository's
+/// remote is learned from its config ([`git::adopt_remotes`]). A nucleus
+/// whose repositories cannot be listed now is tried again next time.
+pub(crate) fn adopt_remotes(settings: &Settings) {
+    let Some(dir) = git::remotes_dir(&settings.path) else {
+        return;
+    };
+    if git::remotes_adopted(&dir).unwrap_or(true) {
+        return;
+    }
+    for environment in one_per_nucleus(settings) {
+        let Nucleus::Host(workspace) = workspace(settings, environment) else {
+            continue;
+        };
+        let Ok(available) = workspace.available() else {
+            return;
+        };
+        for item in available {
+            let _ = workspace.git().remote(&item.bare);
+        }
+    }
+    if let Err(error) = git::adopt_remotes(&dir) {
+        eprintln!("nucleated: keeping the remotes of the repos: {error:#}");
+    }
+}
+
 /// Run one job for one environment and report what it did.
 pub fn run_job(
     settings: &Settings,
@@ -170,6 +198,10 @@ pub fn run_job_with(
     if !environment.root.is_dir() {
         bail!("{} is not a folder", environment.root.display());
     }
+    adopt_remotes(settings);
+    // A remote that never answers holds up the next environment's jobs for
+    // no longer than this, however many repositories name it.
+    let _budget = transfer::budget(transfer::JOB_LIMIT);
     // And no job reaches into a driver's folders from a nucleus beside them.
     let nucleus = workspace(settings, environment)
         .leaving_alone(driver::protected_roots(settings))

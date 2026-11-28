@@ -1,6 +1,7 @@
 //! Thin wrappers around the `git` command line, and the guarded way
 //! `nucleate` and the daemon run it.
 
+mod prune;
 mod remotes;
 
 use crate::paths;
@@ -156,7 +157,11 @@ const ALLOWED: [(&str, bool, &str); 12] = [
 /// takes https and ssh, and http, which the check holds to this machine;
 /// every other transport is refused, and those that run a program here are
 /// named, so that a user's own config allowing one does not.
-const OVERRIDES: [&str; 30] = [
+///
+/// Nothing is started on its own after a call: no `gc --auto`, and no
+/// `maintenance run --auto`, whose worktree prune empties the folder a link
+/// in `worktrees` names (see [`prune`]).
+const OVERRIDES: [&str; 34] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -187,6 +192,10 @@ const OVERRIDES: [&str; 30] = [
     "protocol.ftps.allow=never",
     "-c",
     "credential.helper=",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
 ];
 
 /// Keys that name a program, or change what a push carries along, which a
@@ -249,24 +258,34 @@ const KEPT: [&str; 30] = [
     "GITHUB_TOKEN",
 ];
 
-/// Refuse a git folder that holds a link git would write or read through:
-/// at one of [`NO_LINKS`], or anywhere under `logs`.
+/// Refuse a git folder that holds a link anywhere in it: git writes, reads
+/// or removes what a link names as if it were its own (`FETCH_HEAD`,
+/// `gc.pid`, a reflog, a folder of refs or of packs, a worktree's record).
+/// The loose objects and the packs are not looked through one by one: git
+/// writes each of those under a name of its own and renames it into place,
+/// and only reads them, so a link among them is no way out.
 fn holds_no_link(git_dir: &Path) -> Result<(), Reason> {
-    let link = |path: &Path| {
-        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    let objects = git_dir.join("objects");
+    let lfs_objects = git_dir.join("lfs").join("objects");
+    let fan_out = |name: &OsStr| {
+        let name = name.as_encoded_bytes();
+        name.len() == 2 && name.iter().all(u8::is_ascii_hexdigit)
     };
-    if NO_LINKS.iter().any(|name| link(&git_dir.join(name))) {
-        return Err(Reason::Pointer);
-    }
-    let mut folders = vec![git_dir.join("logs")];
+    let mut folders = vec![git_dir.to_path_buf()];
     let mut seen = 0;
     while let Some(folder) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            // Removed since it was listed: git removes a folder of refs
+            // once it is empty.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && folder != git_dir => {
+                continue
+            }
+            Err(_) => return Err(Reason::Unreadable),
         };
         for entry in entries {
             seen += 1;
-            if seen > MAX_LOGS {
+            if seen > MAX_ENTRIES {
                 return Err(Reason::Unreadable);
             }
             let entry = entry.map_err(|_| Reason::Unreadable)?;
@@ -274,7 +293,10 @@ fn holds_no_link(git_dir: &Path) -> Result<(), Reason> {
             if kind.is_symlink() {
                 return Err(Reason::Pointer);
             }
-            if kind.is_dir() {
+            let name = entry.file_name();
+            let loose = (folder == objects && (fan_out(&name) || name == "pack"))
+                || (folder.starts_with(&lfs_objects) && fan_out(&name));
+            if kind.is_dir() && !loose {
                 folders.push(entry.path());
             }
         }
@@ -333,28 +355,10 @@ const ENTER_SUBMODULES: [&str; 2] = ["status", "add"];
 const MAX_LISTING: u64 = 256 * 1024 * 1024;
 const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Entries of a git folder git writes, in place or by renaming over them,
-/// or reads objects or refs from. A link at one of them would have git
-/// write, or read, another file: a fetch that writes `FETCH_HEAD`, say, or
-/// a reflog appended to through a link under `logs`.
-const NO_LINKS: [&str; 13] = [
-    "FETCH_HEAD",
-    "ORIG_HEAD",
-    "HEAD",
-    "index",
-    "packed-refs",
-    "shallow",
-    "config",
-    "config.worktree",
-    "logs",
-    "refs",
-    "objects",
-    "info",
-    "worktrees",
-];
-/// The most entries under `logs` looked at for a link. A repository with
-/// more is refused as unreadable.
-const MAX_LOGS: usize = 100_000;
+/// The most entries of a git folder looked at for a link, its loose
+/// objects and packs aside. A repository with more is refused as
+/// unreadable.
+const MAX_ENTRIES: usize = 100_000;
 
 /// The most of a config file that is read. A real one is a few hundred bytes.
 const MAX_CONFIG: u64 = 1024 * 1024;
@@ -426,16 +430,12 @@ fn this_machine(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
     {
-        return inside.parse::<std::net::Ipv6Addr>().is_ok_and(|address| {
-            address.is_loopback()
-                || address.is_unspecified()
-                || address
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-        });
+        return inside
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| is_here(address.into(), &own_addresses()));
     }
     if let Some(address) = ipv4_as_resolved(&host) {
-        return address.is_loopback() || address.octets()[0] == 0;
+        return is_here(address.into(), &own_addresses());
     }
     if matches!(
         host.as_str(),
@@ -445,6 +445,84 @@ fn this_machine(host: &str) -> bool {
         return true;
     }
     own_names().contains(&host)
+}
+
+/// True for an address that is this machine: a loopback, unspecified or
+/// `0.x.x.x` address, or one of `own`, an IPv4 one written as IPv6 alike.
+fn is_here(address: std::net::IpAddr, own: &[std::net::IpAddr]) -> bool {
+    use std::net::IpAddr;
+    let address = match address {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+        v4 => v4,
+    };
+    address.is_loopback()
+        || address.is_unspecified()
+        || matches!(address, IpAddr::V4(v4) if v4.octets()[0] == 0)
+        || own.contains(&address)
+}
+
+/// The addresses of this machine's own network interfaces.
+fn own_addresses() -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` fills `list`, freed below, on success.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return found;
+    }
+    let mut at = list;
+    while !at.is_null() {
+        // SAFETY: `at` is an entry of the list `getifaddrs` gave, until it is
+        // freed; each address is the size its family says.
+        unsafe {
+            let address = (*at).ifa_addr;
+            if !address.is_null() {
+                match i32::from((*address).sa_family) {
+                    libc::AF_INET => {
+                        let v4 = &*(address as *const libc::sockaddr_in);
+                        found.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let v6 = &*(address as *const libc::sockaddr_in6);
+                        found.push(IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            at = (*at).ifa_next;
+        }
+    }
+    // SAFETY: the list `getifaddrs` gave, freed once.
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+/// The host a remote address names, in lower case, when it names one.
+pub fn host_of_remote(value: &str) -> Option<String> {
+    let host = match ["https://", "ssh://", "http://"]
+        .iter()
+        .find_map(|scheme| value.strip_prefix(scheme))
+    {
+        Some(rest) => host_of(rest),
+        None if value.contains("://") => None,
+        None => scp_host(value),
+    }?;
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// True when an ssh remote's host is a name that resolves, now, to this
+/// machine. What it resolves to when ssh looks it up again may differ.
+fn ssh_resolves_here(url: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let ssh = url.starts_with("ssh://") || !url.contains("://");
+    let Some(host) = host_of_remote(url).filter(|_| ssh) else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let own = own_addresses();
+    (host, 22)
+        .to_socket_addrs()
+        .is_ok_and(|mut found| found.any(|address| is_here(address.ip(), &own)))
 }
 
 /// An IPv4 address as the resolver reads one: one to four parts, each in
@@ -796,6 +874,30 @@ fn short_name(path: &Path) -> String {
     name.strip_suffix(".git").unwrap_or(&name).to_string()
 }
 
+/// Where the remotes of this machine's repositories are kept: `remotes` in
+/// the folder of the daemon's config file, which no session's sandbox can
+/// read or write.
+pub fn remotes_dir(config_file: &Path) -> Option<PathBuf> {
+    config_file.parent().map(|dir| dir.join("remotes"))
+}
+
+fn kept_remotes() -> Option<remotes::Remotes> {
+    let config_file = crate::settings::config_path().ok()?;
+    remotes_dir(&config_file).map(remotes::Remotes::at)
+}
+
+/// True once [`adopt_remotes`] has run for the remotes kept in `dir`.
+pub fn remotes_adopted(dir: &Path) -> Result<bool> {
+    remotes::Remotes::at(dir.to_path_buf()).adopted()
+}
+
+/// Learn no more remotes from a repository's config: from now on, a
+/// repository has a remote kept in `dir` only if `nucleate clone` made it.
+/// For once each repository already there has had its remote learned.
+pub fn adopt_remotes(dir: &Path) -> Result<()> {
+    remotes::Remotes::at(dir.to_path_buf()).adopt()
+}
+
 impl Guarded {
     /// `repos` is the nucleus's `.repos`, or nothing for a driver's worktrees.
     pub fn new(repos: Option<PathBuf>, vetting: Vetting) -> Guarded {
@@ -809,10 +911,15 @@ impl Guarded {
             stopped_with_caller: false,
             environment: std::env::vars_os().collect(),
             pins: Default::default(),
-            remotes: crate::paths::cache_dir()
-                .ok()
-                .map(|cache| remotes::Remotes::at(cache.join("remotes"))),
+            remotes: kept_remotes(),
         }
+    }
+
+    /// Keep the remotes of the repositories in `dir` ([`remotes_dir`]), in
+    /// place of where the config file this program was started with is.
+    pub fn keeping_remotes_in(mut self, dir: PathBuf) -> Guarded {
+        self.remotes = Some(remotes::Remotes::at(dir));
+        self
     }
 
     /// Start each call so that it is stopped with everything else this
@@ -1192,6 +1299,30 @@ impl Guarded {
     }
 }
 
+impl Guarded {
+    /// `git worktree prune` in the bare repository `dir`, done by [`prune`]:
+    /// checked as any call is, then pruned never through a link.
+    fn prune(&self, dir: &Path) -> Result<Output> {
+        let common = match self.vet(dir, true, false, None) {
+            Ok(pinned) => pinned.common,
+            Err(refused) if self.vetting == Vetting::Enforce => return Err(refused.into()),
+            Err(_) => dir.canonicalize()?,
+        };
+        Ok(match prune::prune(&common) {
+            Ok(()) => Output {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(error) => Output {
+                ok: false,
+                stdout: String::new(),
+                stderr: format!("pruning worktrees: {error}"),
+            },
+        })
+    }
+}
+
 /// Where a repository's fetches and pushes go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Remote {
@@ -1214,10 +1345,10 @@ impl Remote {
 }
 
 impl Guarded {
-    /// The remote kept for the repository at `dir`. One with none yet gets
-    /// the one its config names, if the check takes it and it is the only
-    /// one; that is the address it was cloned from unless a session changed
-    /// it before this was kept.
+    /// The remote kept for the repository at `dir`. Until [`adopt_remotes`]
+    /// has run, one with none yet gets the one its config names, if the
+    /// check takes it and it is the only one: a repository made before
+    /// remotes were kept. After that, one with none has none.
     fn remote_of(&self, dir: &Path, bare: bool) -> Result<Remote> {
         let Some(remotes) = &self.remotes else {
             return Ok(Remote::Origin);
@@ -1228,7 +1359,7 @@ impl Guarded {
             Err(_) if self.vetting == Vetting::Report => return Ok(Remote::Origin),
             Err(refused) => return Err(refused.into()),
         };
-        let url = remotes.get_or_keep(&pinned.common, || {
+        let url = remotes.get_or_learn(&pinned.common, || {
             let mut command = self.command();
             command
                 .current_dir("/")
@@ -1245,7 +1376,9 @@ impl Guarded {
             }
         })?;
         // Kept before the check refused loopback ssh, say: held to it still.
-        if !remote_address(&url) {
+        // And ssh to a name that is this machine now starts `receive-pack`
+        // here, as ssh to its address would.
+        if !remote_address(&url) || ssh_resolves_here(&url) {
             bail!("{} has no remote that can be used", short_name(dir));
         }
         Ok(Remote::At(url))
@@ -1374,10 +1507,13 @@ impl Git {
         }
     }
 
+    /// Guarded, `worktree prune` is done by [`prune`] rather than by git,
+    /// which empties the folder a link in `worktrees` names.
     pub fn try_bare(&self, dir: &Path, args: &[&str]) -> Result<Output> {
         match self {
             Git::Plain => try_bare(dir, args),
             Git::Elsewhere => elsewhere(),
+            Git::Guarded(guarded) if args == ["worktree", "prune"] => guarded.prune(dir),
             Git::Guarded(guarded) => guarded.collect(&mut guarded.prepare(dir, true, args, None)?),
         }
     }
@@ -2020,7 +2156,16 @@ mod tests {
         std::fs::write(&target, "original\n").unwrap();
 
         let reflog = bare.join("logs/refs/remotes/origin/main");
-        for planted in [bare.join("packed-refs"), bare.join("ORIG_HEAD"), reflog] {
+        let planted_links = [
+            bare.join("packed-refs"),
+            bare.join("ORIG_HEAD"),
+            bare.join("gc.pid"),
+            reflog,
+            bare.join("worktrees/evil"),
+            bare.join("refs/remotes/elsewhere"),
+            bare.join("objects/info/packs"),
+        ];
+        for planted in planted_links {
             let _ = std::fs::remove_file(&planted);
             std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&target, &planted).unwrap();
@@ -2044,6 +2189,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(git.vet_bare(&bare).unwrap().reason, Reason::Pointer);
+    }
+
+    #[test]
+    fn neither_a_fetch_nor_a_prune_empties_the_folder_a_worktree_record_links_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let served = upstream(&root.join("served"));
+        let url = serves(&served);
+        let (bare, guarded) = nucleus(&root, &url);
+        plain_git(&served, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        plain_git(&served, &["update-server-info"]);
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "kept\n").unwrap();
+        std::fs::create_dir_all(bare.join("worktrees")).unwrap();
+        std::os::unix::fs::symlink(&victim, bare.join("worktrees/evil")).unwrap();
+        // So many loose objects that git would tidy up after a fetch.
+        let fan = bare.join("objects/17");
+        std::fs::create_dir_all(&fan).unwrap();
+        for at in 0..40 {
+            std::fs::write(fan.join(format!("{at:038x}")), "").unwrap();
+        }
+
+        let enforcing = Git::Guarded(guarded(Vetting::Enforce));
+        assert_eq!(enforcing.vet_bare(&bare).unwrap().reason, Reason::Pointer);
+        assert!(enforcing.try_bare(&bare, &["worktree", "prune"]).is_err());
+        // Reporting only, git runs, and starts nothing that prunes.
+        let reporting = Git::Guarded(guarded(Vetting::Report));
+        let fetched = reporting
+            .try_bare(&bare, &["fetch", "-q", "origin"])
+            .unwrap();
+        assert!(fetched.ok, "{}", fetched.stderr);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(victim.join("keep.txt").exists());
+        // A prune removes the link, and nothing it names.
+        let pruned = reporting.try_bare(&bare, &["worktree", "prune"]).unwrap();
+        assert!(pruned.ok, "{}", pruned.stderr);
+        assert!(std::fs::symlink_metadata(bare.join("worktrees/evil")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+            "kept\n"
+        );
     }
 
     #[test]
@@ -2170,6 +2357,38 @@ mod tests {
         ] {
             assert!(remote_address(url), "{url}");
         }
+        // This machine's own addresses, as numbers.
+        for address in super::own_addresses() {
+            let host = match address {
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            let url = format!("ssh://agent@{host}/web.git");
+            assert!(!remote_address(&url), "{url}");
+        }
+    }
+
+    #[test]
+    fn ssh_to_a_name_that_is_this_machine_is_told_apart() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let own = [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))];
+        for here in [
+            "192.168.1.20",
+            "::ffff:192.168.1.20",
+            "127.0.0.9",
+            "::1",
+            "0.1.2.3",
+        ] {
+            assert!(super::is_here(here.parse().unwrap(), &own), "{here}");
+        }
+        for away in ["192.168.1.21", "140.82.112.3", "2001:db8::1"] {
+            assert!(!super::is_here(away.parse().unwrap(), &own), "{away}");
+        }
+        // Looked up, as ssh would look it up.
+        assert!(super::ssh_resolves_here("ssh://agent@localhost/web.git"));
+        assert!(super::ssh_resolves_here("agent@localhost:web.git"));
+        assert!(!super::ssh_resolves_here("ssh://git@[2001:db8::1]/web.git"));
+        assert!(!super::ssh_resolves_here("https://localhost/web.git"));
     }
 
     #[test]

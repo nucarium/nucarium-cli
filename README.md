@@ -84,11 +84,13 @@ and name are capitalised, finds it and changes nothing.
 `http://` to anywhere but this machine, and ssh to this machine are refused,
 and nothing is made: see [Git in session repos](#git-in-session-repos).
 
-The address is kept, apart from the repo, in `~/.cache/nucleated/remotes/`.
+The address is kept, apart from the repo, in `~/.config/nucleated/remotes/`.
 Every fetch and push `nucleate` and the daemon make for the repo goes there,
-whatever the repo's config says later. A repo cloned before this was kept
-keeps the address its config has the first time it is fetched or pushed. To
-move a repo to another address, clone it again.
+whatever the repo's config says later. The first housekeeping run after an
+upgrade keeps, for each repo already there, the address its config has then;
+after that, a repo `nucleate clone` did not make has no address, and is
+never fetched or pushed. A repo moved to its owner folder keeps its address.
+To move a repo to another address, clone it again.
 
 A repo is available when its clone exists. Its label is `owner/name`, and two
 owners' repos of the same name live side by side. `<owner>` is the repo's
@@ -1465,12 +1467,12 @@ there:
   the global config below, and never a repo's. Where a `github_token_file` is
   set, the helper for `https://github.com` is replaced on the command line by
   one that reads that file; only the file's path is on the command line.
-- It refuses a repo whose git folder holds a link where git writes or reads
-  through one (`FETCH_HEAD`, `ORIG_HEAD`, `HEAD`, `index`, `packed-refs`,
-  `shallow`, `config`, `config.worktree`, `logs` and anything under it,
-  `refs`, `objects`, `info`, `worktrees`), and one with
-  `objects/info/alternates`, which reads another repo's objects as its own.
-  A fetch never writes `FETCH_HEAD`.
+- It refuses a repo whose git folder holds a link anywhere in it but among
+  its loose objects and packs, and one with `objects/info/alternates`, which
+  reads another repo's objects as its own. A fetch never writes
+  `FETCH_HEAD`, git starts no `gc` or `maintenance` of its own after a call,
+  and `git worktree prune` is done by `nucleate` itself, which removes a
+  link in `worktrees/` and never what it names.
 - It refuses a worktree with no `.git` of its own, or one whose `.git`, or
   whose `commondir`, leads outside the nucleus's `.repos/`, or nowhere. It
   then hands git a worktree's folders as it checked them, so a worktree's
@@ -1514,8 +1516,12 @@ there:
   `EMAIL`, `GH_TOKEN` and `GITHUB_TOKEN`. `GIT_SSH_COMMAND`, `GIT_ASKPASS`,
   `GIT_ALLOW_PROTOCOL` and the rest are left out.
 - Each call stops after 30 minutes; a fetch or push the daemon makes on its
-  own schedule stops after 5, so a remote that never answers holds up no
-  other repo for long.
+  own schedule stops after 5. The fetches and pushes of one housekeeping job
+  over one environment stop after 10 minutes in all, and a host that runs out
+  of time is not tried again in that job, so a remote that never answers
+  holds up no other environment for long.
+- An ssh address whose name is this machine when the daemon looks it up is
+  refused when it is fetched or pushed.
 
 `nucleate` always enforces the check; `vetting` in the daemon's config does
 not change it. A command that would run git in a refused repo fails with
