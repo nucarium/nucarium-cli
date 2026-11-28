@@ -1220,8 +1220,8 @@ impl Workspace {
     /// owner as its label has it (`_` for a repo with none), so a repo of
     /// the same name from another owner never gets them. A nucleus seeded
     /// before that has `.seeds/<name>/`, which is still used, but only
-    /// while this nucleus has no other repo of that name and no owner
-    /// folder of that name, so that it can be meant for no other.
+    /// while this nucleus has no other repo of that name and that folder
+    /// cannot be an owner's: see [`Workspace::may_be_owners`].
     fn seed_root(&self, item: &Available) -> Result<Option<PathBuf>> {
         // A label read from a remote's address is a key only when it is a
         // name an owner folder and a repo folder may have.
@@ -1236,7 +1236,7 @@ impl Workspace {
             return Ok(Some(keyed));
         }
         let flat = self.seeds_dir.join(&item.repo);
-        if !real_dir(&flat) {
+        if !real_dir(&flat) || self.may_be_owners(&item.repo) {
             return Ok(None);
         }
         let available = self.available()?;
@@ -1251,6 +1251,39 @@ impl Workspace {
                 .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(&item.repo))
         });
         Ok((same_name == 1 && !an_owner).then_some(flat))
+    }
+
+    /// True when `.seeds/<repo>` may hold other repos' seeds, as an owner
+    /// folder does, whether or not that owner's repos are here now: `repo`
+    /// is [`layout::NO_OWNER`]; or it could be an owner's name and the
+    /// folder holds a folder whose name is not a dotfile's (a repo's seeds
+    /// sit in one; a repo's own seeds are files and folders such as
+    /// `.vscode`); or `.seeds` has a folder of that name spelled another
+    /// way. Also true when the folder cannot be read.
+    fn may_be_owners(&self, repo: &str) -> bool {
+        if repo.eq_ignore_ascii_case(layout::NO_OWNER) {
+            return true;
+        }
+        let Ok(seeds) = fs::read_dir(&self.seeds_dir) else {
+            return true;
+        };
+        let is_dir = |path: &Path| fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+        let another_spelling = seeds.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name != repo && name.eq_ignore_ascii_case(repo) && is_dir(&entry.path())
+        });
+        if another_spelling {
+            return true;
+        }
+        if !layout::valid_owner(repo) {
+            return false;
+        }
+        let Ok(flat) = fs::read_dir(self.seeds_dir.join(repo)) else {
+            return true;
+        };
+        flat.flatten().any(|entry| {
+            !entry.file_name().to_string_lossy().starts_with('.') && is_dir(&entry.path())
+        })
     }
 
     /// Copy into a new worktree the seed files its repository's committed
@@ -2408,6 +2441,73 @@ mod tests {
             .into_iter()
             .find(|item| item.repo == "demo")
             .unwrap();
+        assert_eq!(workspace.seed_root(&item).unwrap(), None);
+    }
+
+    /// A nucleus in `root` with one repo, `octo`, cloned from no GitHub
+    /// owner and so labelled by its name alone.
+    fn nucleus_with_octo(root: &Path) -> (Workspace, super::Available) {
+        let (workspace, _) = nucleus(root);
+        let bare = root.join(".repos").join("octo.git");
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "-q", "--bare", bare.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let item = workspace
+            .available()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.repo == "octo")
+            .unwrap();
+        assert_eq!(item.label, "octo");
+        (workspace, item)
+    }
+
+    #[test]
+    fn flat_seeds_are_used_only_where_they_cannot_be_an_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, item) = nucleus_with_octo(&root);
+        let flat = root.join(".seeds").join("octo");
+
+        // The repo's own seeds: files, and folders such as `.vscode`.
+        fs::create_dir_all(flat.join(".vscode")).unwrap();
+        fs::write(flat.join(".env"), "OCTO=1\n").unwrap();
+        fs::write(flat.join(".vscode").join("settings.json"), "{}\n").unwrap();
+        assert_eq!(workspace.seed_root(&item).unwrap(), Some(flat.clone()));
+
+        // The GitHub owner octo's folder, holding the seeds of its repo
+        // demo, which is not in this nucleus now.
+        fs::create_dir_all(flat.join("demo")).unwrap();
+        fs::write(flat.join("demo").join(".env"), "DEMO=1\n").unwrap();
+        assert_eq!(workspace.seed_root(&item).unwrap(), None);
+
+        // The folder of repos with no owner never is one repo's.
+        let none = super::Available {
+            repo: "_".to_string(),
+            label: "_".to_string(),
+            bare: item.bare.clone(),
+        };
+        fs::create_dir_all(root.join(".seeds").join("_")).unwrap();
+        fs::write(root.join(".seeds").join("_").join(".env"), "X=1\n").unwrap();
+        assert_eq!(workspace.seed_root(&none).unwrap(), None);
+    }
+
+    #[test]
+    fn flat_seeds_are_not_used_beside_an_owner_folder_spelled_another_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, item) = nucleus_with_octo(&root);
+        let owners = root.join(".seeds").join("Octo");
+        fs::create_dir_all(owners.join("demo")).unwrap();
+        fs::write(owners.join("demo").join(".env"), "DEMO=1\n").unwrap();
+        // Where names differ in case only, the same folder.
+        let flat = root.join(".seeds").join("octo");
+        fs::create_dir_all(&flat).unwrap();
+        fs::write(flat.join(".env"), "OCTO=1\n").unwrap();
         assert_eq!(workspace.seed_root(&item).unwrap(), None);
     }
 

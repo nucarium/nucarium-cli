@@ -559,8 +559,7 @@ fn a_seed_is_never_written_through_a_link_the_repo_commits() {
     f.git(&f.upstream, &["add", "-A"]);
     f.git(&f.upstream, &["commit", "-q", "-m", "links"]);
     f.git(&f.bare(), &["fetch", "-q", "origin"]);
-    // Kept by the repo's name alone, as before owner folders.
-    let seeds = f.root.join(".seeds").join("demo");
+    let seeds = f.root.join(".seeds").join("_").join("demo");
     fs::create_dir_all(seeds.join("config")).unwrap();
     fs::write(seeds.join(".env"), "SECRET=1\n").unwrap();
     fs::write(seeds.join("config/local.yml"), "local: true\n").unwrap();

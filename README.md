@@ -227,8 +227,10 @@ anywhere but GitHub), which only you populate (an `.env`, say). No seed, no
 copy, no error.
 
 Seeds in `<root>/.seeds/<repo>/`, from before owner folders, are still copied,
-but only while the nucleus has one repo of that name. Move them to the owner's
-folder.
+but only while the nucleus has one repo of that name and the folder cannot be
+an owner's: not `_`, no other folder of that name in another case, and, for a
+name an owner could have, no folder in it but dotfolders such as `.vscode`.
+Move them to the owner's folder.
 
 A seed is never written through a link the repository commits: a committed
 link where a seed file goes is replaced by the file, and a seed whose folder is
