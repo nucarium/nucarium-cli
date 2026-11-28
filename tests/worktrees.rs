@@ -218,26 +218,90 @@ fn a_watch_that_takes_worktrees_is_sent_them_and_one_that_does_not_is_not() {
 }
 
 #[test]
-fn with_actions_off_a_push_and_a_clean_up_are_refused_and_nothing_changes() {
+fn with_actions_off_nothing_is_taken_written_or_run() {
     let rig = Rig::new();
     let worktree = rig.session("fix-login");
     commit(&worktree, "a.txt");
     fs::write(worktree.join("notes.txt"), "only here\n").unwrap();
     let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let (mock, actions) = watch(true);
+    rig.sign_in(&mock.url);
     for (id, kind, discard) in [
         ("wta_0000000000000001", "push", false),
         ("wta_0000000000000002", "clean_up", true),
     ] {
         let mut asked = action("fix-login", kind, discard);
         asked["id"] = json!(id);
-        let result = act(&rig, asked);
-        assert_eq!(result["outcome"], "refused", "{kind}");
-        assert_eq!(result["detail"], "Actions are off on this box.", "{kind}");
+        actions.lock().unwrap().push(asked);
     }
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    assert_eq!(run_actions(&rig), 0);
+    beats.beat();
+    assert_eq!(results(&mock), Vec::<Value>::new());
+    let actions_dir = rig.home.state_dir().join("worktree-actions");
+    let files: Vec<_> = walk(&actions_dir);
+    assert_eq!(files, Vec::<std::path::PathBuf>::new());
     assert!(worktree.join("notes.txt").is_file());
     assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
     assert!(git(&rig.upstream, &["branch", "--list", "workspace/*"]).is_empty());
-    assert!(git(&rig.upstream, &["for-each-ref", "refs/wip"]).is_empty());
+}
+
+/// Every file under a folder, if it is there.
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(walk(&entry.path()));
+        } else {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+#[test]
+fn an_action_taken_before_actions_were_turned_off_is_refused_unrun() {
+    let rig = rig();
+    let worktree = rig.session("fix-login");
+    commit(&worktree, "a.txt");
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let (mock, actions) = watch(false);
+    rig.sign_in(&mock.url);
+    actions
+        .lock()
+        .unwrap()
+        .push(action("fix-login", "push", false));
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    rig.configure("");
+    assert_eq!(run_actions(&rig), 1);
+    // A daemon started on the new config tells Watch what became of it.
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    beats.beat();
+    let carried = results(&mock);
+    assert_eq!(carried.len(), 1, "{carried:?}");
+    assert_eq!(carried[0]["outcome"], "refused");
+    assert_eq!(carried[0]["detail"], "Actions are off on this box.");
+    assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
+    assert!(git(&rig.upstream, &["branch", "--list", "workspace/*"]).is_empty());
+}
+
+#[test]
+fn of_one_answer_one_action_a_folder_is_taken_and_no_more_folders_than_a_report_holds() {
+    let rig = rig();
+    let mut asked: Vec<worktrees::Action> = Vec::new();
+    for n in 0..(worktrees::MAX_FOLDERS + 50) {
+        for kind in ["push", "clean_up"] {
+            let mut one = action(&format!("folder-{n}"), kind, false);
+            one["id"] = json!(format!("wta_{:016}", asked.len()));
+            asked.push(serde_json::from_value(one).unwrap());
+        }
+    }
+    worktrees::take(&rig.settings(), &asked, SystemTime::now());
+    let queued = walk(&rig.home.state_dir().join("worktree-actions").join("queue"));
+    assert_eq!(queued.len(), worktrees::MAX_FOLDERS);
 }
 
 #[test]
@@ -411,6 +475,9 @@ fn nothing_runs_while_the_record_of_started_actions_cannot_be_read_and_watch_hea
     fs::write(&started, "{ not json").unwrap();
     assert_eq!(run_actions(&rig), 0);
     assert!(git(&rig.upstream, &["branch", "--list", "workspace/*"]).is_empty());
+    // A daemon started on the new config tells Watch what became of it.
+    let mut beats = Beats::new(&rig);
+    beats.beat();
     beats.beat();
     let carried = results(&mock);
     assert_eq!(carried.len(), 1, "{carried:?}");

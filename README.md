@@ -432,7 +432,7 @@ target = "hosted"
 # setup_dir = "/var/lib/nucarium/environments"
 
 # Whether the box runs what Watch asks it to do with a session folder, Push
-# and Clean up (see Worktrees in Watch). Off unless set: each is refused.
+# and Clean up (see Worktrees in Watch). Off unless set: none is taken or run.
 worktree_actions = false
 
 # Whether each session's name is sent to Watch (see Session names). Off
