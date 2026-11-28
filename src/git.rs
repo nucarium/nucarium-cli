@@ -1929,6 +1929,16 @@ fn timed(command: &mut Command, timeout: std::time::Duration) -> Result<Output> 
 }
 
 impl Git {
+    /// Learn no repository's remote from its config outside the daemon's
+    /// sweep ([`Guarded::sweeping_remotes`]): for what a session's agent
+    /// starts, such as the MCP server and the hooks.
+    pub fn learning_no_remotes(self) -> Git {
+        match self {
+            Git::Guarded(guarded) => Git::Guarded(guarded.sweeping_remotes()),
+            other => other,
+        }
+    }
+
     /// True when a refused repository is not run in.
     pub fn enforcing(&self) -> bool {
         matches!(self, Git::Guarded(guarded) if guarded.vetting == Vetting::Enforce)

@@ -346,3 +346,48 @@ fn cloning_a_repo_again_keeps_the_address_it_is_given_where_it_is_the_same_repo(
     let fetched = git(&bare, &["for-each-ref", "refs/remotes/origin"]);
     assert!(!fetched.contains("planted"), "{fetched}");
 }
+
+#[test]
+fn a_sessions_agent_learns_no_remote_in_a_nucleus_the_daemon_does_not_run() {
+    let rig = Rig::new();
+    let other = rig.home.dir.join("client-b");
+    let nucleate = |args: &[&str], stdin: &str, dir: &Path| {
+        let mut command = rig.home.nucleate();
+        command
+            .current_dir(dir)
+            .arg("--root")
+            .arg(&other)
+            .args(args);
+        run(&mut command, stdin)
+    };
+    let made = nucleate(&["init"], "", &rig.home.dir);
+    assert!(made.status.success(), "{}", stderr(&made));
+    let cloned = nucleate(&["clone", &rig.remote()], "", &rig.home.dir);
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let created = nucleate(&["create-session", "s1"], "", &rig.home.dir);
+    assert!(created.status.success(), "{}", stderr(&created));
+    // As a nucleate from before left it: no address kept for the repo.
+    let _ = fs::remove_dir_all(kept(&rig));
+    // A session's agent points the repo elsewhere, then adds it.
+    let (elsewhere, other_url) = elsewhere(&rig);
+    git(&elsewhere, &["branch", "planted"]);
+    let bare = other.join(".repos").join("_").join("web.git");
+    git(&bare, &["config", "remote.origin.url", &other_url]);
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_repo","arguments":{"repo":"web"}}}"#,
+        "\n",
+    );
+    let session = other.join(".worktrees").join("s1");
+    let served = nucleate(&["mcp"], input, &session);
+    assert!(served.status.success(), "{}", stderr(&served));
+    let reply: Value = serde_json::from_slice(&served.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let fetched = git(&bare, &["for-each-ref", "refs/remotes/origin"]);
+    assert!(!fetched.contains("planted"), "{fetched}");
+    let learned = fs::read_dir(kept(&rig))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| fs::read_to_string(entry.path()).is_ok_and(|text| text.contains(&other_url)));
+    assert!(!learned);
+}

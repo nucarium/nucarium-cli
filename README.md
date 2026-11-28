@@ -98,8 +98,9 @@ the check refused then or one made since by anything but `nucleate clone`,
 is never fetched or pushed, and says `no remote is kept for <repo>: clone it
 again with nucleate clone and its address`; `nucleate clone <url>` of it
 keeps `<url>` as its address. In a nucleus the daemon does not run,
-`nucleate` keeps for each repo the address its config has when it is first
-fetched. A repo moved
+`nucleate` keeps for each repo the address its config has when a command you
+run first fetches it; `nucleate mcp`, `nucleate hook-create` and `nucleate
+hook-remove`, which a session's agent starts, keep none. A repo moved
 to its owner folder keeps its address. In a container, no address is kept:
 fetches and pushes go to the repo's `origin`.
 To move a repo to another address, remove it and clone it again.

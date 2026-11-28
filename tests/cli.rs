@@ -700,6 +700,9 @@ fn refresh_drops_branches_deleted_on_the_remote() {
 #[test]
 fn the_create_hook_prints_only_the_new_session_path() {
     let f = Fixture::new();
+    // The person's own `nucleate` keeps the repo's remote; what a session's
+    // agent starts learns none.
+    f.ok(&f.root, &["refresh"]);
     let payload = format!(r#"{{"name":"hooked","cwd":"{}"}}"#, f.root.display());
     let out = f.with_stdin(&f.root, &["hook-create", "demo"], &payload);
     assert!(
@@ -1057,6 +1060,9 @@ fn the_remove_hook_leaves_a_session_with_unsaved_work() {
 #[test]
 fn the_mcp_server_lists_its_tools_and_adds_a_repo() {
     let f = Fixture::new();
+    // The person's own `nucleate` keeps the repo's remote; what a session's
+    // agent starts learns none.
+    f.ok(&f.root, &["refresh"]);
     f.ok(&f.root, &["create-session", "s1"]);
     let session = f.session("s1");
     let input = concat!(

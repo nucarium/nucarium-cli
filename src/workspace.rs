@@ -532,6 +532,13 @@ impl Workspace {
         self
     }
 
+    /// Learn no repo's remote from its config: for what a session's agent
+    /// starts, which may have set that config ([`git::Git::learning_no_remotes`]).
+    pub fn learning_no_remotes(mut self) -> Self {
+        self.git = self.git.learning_no_remotes();
+        self
+    }
+
     pub fn git(&self) -> &git::Git {
         &self.git
     }
