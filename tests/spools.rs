@@ -19,8 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 enum Folder {
     /// `client-a`'s container's own.
     Container,
-    /// The shared one, which host environments and containers started
-    /// before the change write.
+    /// The shared one, which host environments write.
     Shared,
 }
 
@@ -79,6 +78,21 @@ fn box_with_t3_beside_the_login() -> Rig {
     box_with_t3(CLIENT_A_CONTAINER_UNIT)
 }
 
+/// As [`box_with_t3_beside_the_login`], with a host environment,
+/// `client-b`, beside them.
+fn box_with_t3_and_a_host() -> Rig {
+    let rig = Rig::new();
+    rig.configure_in_container(&format!(
+        "[[environment]]\nname = \"client-a-t3\"\nroot = \"{root}\"\ndriver = \"t3code\"\n\
+         check = \"true\"\n{CLIENT_A_CONTAINER_UNIT}driver_home = \"{home}\"\n\
+         driver_poll = \"off\"\n\n\
+         [[environment]]\nname = \"client-b\"\nroot = \"{root}\"\ncheck = \"true\"\n",
+        root = rig.root.display(),
+        home = rig.home.dir.join("no-t3-here").display(),
+    ));
+    rig
+}
+
 /// What every batch sent carried, in order.
 fn sent(mock: &common::Mock) -> Vec<Value> {
     assert_eq!(common::contract::violations(mock), Vec::<String>::new());
@@ -128,8 +142,8 @@ fn each_environments_own_folder_is_read_beside_the_shared_one() {
     ));
     let mock = gate::watch();
     rig.sign_in(&mock.url);
-    // A host environment, and a container started before the change,
-    // still write the shared folder: the container until it starts again
+    // A host environment writes the shared folder. A container started
+    // before the change does too, and is not heard until it starts again
     // with its own.
     write(
         &rig.spool_dir(),
@@ -163,10 +177,6 @@ fn each_environments_own_folder_is_read_beside_the_shared_one() {
     assert_eq!(
         told,
         [
-            (
-                "client-a".to_string(),
-                "from-before-the-restart".to_string()
-            ),
             ("client-a".to_string(), "in-the-container".to_string()),
             ("client-b".to_string(), "on-the-host".to_string()),
         ]
@@ -177,55 +187,124 @@ fn each_environments_own_folder_is_read_beside_the_shared_one() {
 }
 
 #[test]
-fn once_a_container_has_written_its_own_folder_the_shared_one_no_longer_speaks_for_it() {
+fn the_shared_folder_speaks_only_for_host_environments_with_no_driver() {
     let rig = Rig::new();
     rig.configure_in_container(&format!(
-        "[[environment]]\nname = \"client-b\"\nroot = \"{}\"\ncheck = \"true\"\n",
-        rig.root.display()
+        "[[environment]]\nname = \"client-a-t3\"\nroot = \"{root}\"\ndriver = \"t3code\"\n\
+         check = \"true\"\ndriver_home = \"{home}\"\ndriver_poll = \"off\"\n\n\
+         [[environment]]\nname = \"client-b\"\nroot = \"{root}\"\ncheck = \"true\"\n",
+        root = rig.root.display(),
+        home = rig.home.dir.join("no-t3-here").display(),
     ));
     let mock = gate::watch();
     rig.sign_in(&mock.url);
+    // Anything on the host, which writes the shared folder, speaking for
+    // the container before it has written its own, for the driver's
+    // environment, or for an environment this box does not have.
+    for (ms, env_id, session_id) in [
+        (0, "client-a", "forged-for-the-container"),
+        (1, "client-a-t3", "forged-for-the-driver"),
+        (2, "client-z", "for-no-environment"),
+        (3, "client-b", "on-the-host"),
+    ] {
+        write(
+            &rig.spool_dir(),
+            EventType::PermissionPrompt,
+            ms,
+            session(env_id, session_id),
+        );
+    }
+    // What the daemon writes of a driver's look, in its own folder.
+    write(
+        &rig.daemon_spool(),
+        EventType::PermissionPrompt,
+        4,
+        session("client-a-t3", "from-a-look"),
+    );
+    gate::tick(&rig);
+    // The container's own session, and then an outcome for it from the
+    // host.
     write(
         &rig.container_spool(),
         EventType::PermissionPrompt,
-        0,
+        5,
         session("client-a", "in-the-container"),
     );
     gate::tick(&rig);
-    // Anything on the host, which writes the shared folder, speaking for
-    // the container, or for an environment this box does not have.
     write(
         &rig.spool_dir(),
-        EventType::PermissionPrompt,
-        1,
-        session("client-a", "forged-from-the-host"),
-    );
-    write(
-        &rig.spool_dir(),
-        EventType::PermissionPrompt,
-        2,
-        session("client-z", "for-no-environment"),
-    );
-    write(
-        &rig.spool_dir(),
-        EventType::PermissionPrompt,
-        3,
-        session("client-b", "on-the-host"),
+        EventType::Outcome,
+        6,
+        Draft {
+            commits: Some(3),
+            ..session("client-a", "in-the-container")
+        },
     );
     gate::tick(&rig);
-    let mut told = names(&sent(&mock));
+    let events = sent(&mock);
+    assert!(events.iter().all(|event| event["type"] != "outcome"));
+    let mut told = names(&events);
     told.sort();
     assert_eq!(
         told,
         [
             ("client-a".to_string(), "in-the-container".to_string()),
+            ("client-a-t3".to_string(), "from-a-look".to_string()),
             ("client-b".to_string(), "on-the-host".to_string()),
         ]
     );
     assert!(rig.spooled().is_empty());
+    assert!(rig.spooled_by_daemon().is_empty());
     let store = Store::new(&rig.home.state_dir());
-    assert!(store.load("client-a", "forged-from-the-host").is_none());
+    assert!(store.load("client-a", "forged-for-the-container").is_none());
+    assert!(store.load("client-a-t3", "forged-for-the-driver").is_none());
     assert!(store.load("client-z", "for-no-environment").is_none());
+}
+
+#[test]
+fn a_hook_in_a_driven_host_environment_writes_nothing_and_one_beside_it_is_heard() {
+    use serde_json::json;
+    let rig = Rig::new();
+    let driven = rig.home.dir.join("t3-work");
+    std::fs::create_dir_all(driven.join("task")).unwrap();
+    rig.configure(&format!(
+        "[[environment]]\nname = \"t3\"\nroot = \"{root}\"\ndriver = \"t3code\"\n\
+         check = \"true\"\ndriver_home = \"{home}\"\ndriver_poll = \"off\"\n",
+        root = driven.display(),
+        home = rig.home.dir.join("no-t3-here").display(),
+    ));
+    let prompt = |session: &str, cwd: &Path, env: Option<&str>| {
+        let mut command = rig.nucleated();
+        command.args(["hook", "Notification"]);
+        if let Some(env) = env {
+            command.args(["--env", env]);
+        }
+        let payload = json!({
+            "session_id": session, "cwd": cwd, "notification_type": "permission_prompt",
+        });
+        let out = common::run(&mut command, &payload.to_string());
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    };
+
+    prompt("named-for-the-driver", &driven.join("task"), Some("t3"));
+    prompt("in-the-drivers-folder", &driven.join("task"), None);
+    prompt("on-the-host", &rig.root, None);
+
+    let spooled: Vec<(String, String)> = rig
+        .spooled()
+        .iter()
+        .map(|record| {
+            (
+                record["event"]["env_id"].as_str().unwrap().to_string(),
+                record["event"]["session_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spooled,
+        [("client-a".to_string(), "on-the-host".to_string())]
+    );
 }
 
 #[test]
@@ -402,7 +481,7 @@ fn a_folder_full_of_files_that_are_no_records_has_only_a_few_kept_and_holds_noth
     }
     // An event in another folder, after all of them.
     let good = write(
-        &rig.spool_dir(),
+        &rig.daemon_spool(),
         EventType::PermissionPrompt,
         junk as u64 + 10,
         session("client-a", "its-own"),
@@ -521,18 +600,19 @@ fn a_claim_counts_only_from_the_folder_of_an_environment_in_the_drivers_containe
         "client-a\n0123456789abcdef"
     );
 
-    // From the shared folder: the event is kept, the claim is not.
-    let rig = box_with_t3_beside_the_login();
+    // From the shared folder: a host environment's event is kept, its
+    // claim is not.
+    let rig = box_with_t3_and_a_host();
     write(
         &folder(&rig, Folder::Shared),
         EventType::UserPromptSubmit,
         0,
-        claimed(session("client-a", "s1")),
+        claimed(session("client-b", "s1")),
     );
     gate::tick(&rig);
     assert!(claims(&rig).is_empty());
     assert!(Store::new(&rig.home.state_dir())
-        .load("client-a", "s1")
+        .load("client-b", "s1")
         .is_some());
 
     // From another container than the driver's.
@@ -712,8 +792,11 @@ fn a_counted_claim_puts_the_driver_reference_on_the_sessions_events_while_it_sta
 
 #[test]
 fn a_driver_reference_a_hook_writes_is_dropped_from_every_folder() {
-    for from in [Folder::Container, Folder::Shared] {
-        let rig = box_with_t3_beside_the_login();
+    for (from, env_id) in [
+        (Folder::Container, "client-a"),
+        (Folder::Shared, "client-b"),
+    ] {
+        let rig = box_with_t3_and_a_host();
         let mock = gate::watch_taking(&["driver_session"]);
         rig.sign_in(&mock.url);
         write(
@@ -723,7 +806,7 @@ fn a_driver_reference_a_hook_writes_is_dropped_from_every_folder() {
             Draft {
                 driver_env: Some("client-a-t3".into()),
                 driver_session: Some("thread_01HZX".into()),
-                ..session("client-a", "s1")
+                ..session(env_id, "s1")
             },
         );
         gate::tick(&rig);

@@ -1046,7 +1046,7 @@ pub fn apply(
         .collect();
     memory.uncounted_worktrees = look.uncounted_worktrees;
 
-    let spool = Spool::new(&settings.spool_dir);
+    let spool = Spool::of_daemon(&settings.state_dir);
     // A spool nobody is emptying is not allowed to fill the disk. What was
     // seen is seen again at the next look.
     if spool.holds_at_least(settings.spool_max_events.saturating_mul(2)) {
@@ -1785,7 +1785,7 @@ mod tests {
     ) -> Vec<(String, String)> {
         let environment = settings.environment("t3").unwrap();
         applied(settings, environment, memory, result, now);
-        let spool = Spool::new(&settings.spool_dir);
+        let spool = Spool::of_daemon(&settings.state_dir);
         spool
             .pending()
             .into_iter()
@@ -1918,7 +1918,7 @@ mod tests {
         );
         // Applied as the daemon applies them: oldest id first, and an event
         // with an id no newer than the last changes nothing.
-        let spool = Spool::new(&settings.spool_dir);
+        let spool = Spool::of_daemon(&settings.state_dir);
         let mut session = None;
         for id in spool.pending() {
             let applied = sessions::apply(session, &spool.read(&id).unwrap()).unwrap();
@@ -1947,7 +1947,7 @@ mod tests {
             list(vec![limited(Phase::Failed)]),
             at(0),
         );
-        let spool = Spool::new(&settings.spool_dir);
+        let spool = Spool::of_daemon(&settings.state_dir);
         let records: Vec<_> = spool
             .pending()
             .iter()
@@ -2836,7 +2836,7 @@ mod tests {
                 ..Look::default()
             });
             applied(&settings, environment, &mut memory, look, at(round as u64));
-            let _ = fs::remove_dir_all(&settings.spool_dir);
+            let _ = fs::remove_dir_all(Spool::of_daemon(&settings.state_dir).dir());
             assert!(
                 memory.sessions.len() <= MAX_REMEMBERED,
                 "{}",
@@ -3117,9 +3117,10 @@ mod tests {
         let (_dir, mut settings) = rig();
         settings.spool_max_events = 1;
         let mut memory = Memory::new("t3code");
-        fs::create_dir_all(&settings.spool_dir).unwrap();
+        let spool = Spool::of_daemon(&settings.state_dir);
+        fs::create_dir_all(spool.dir()).unwrap();
         for name in ["a.json", "b.json"] {
-            fs::write(settings.spool_dir.join(name), "{}").unwrap();
+            fs::write(spool.dir().join(name), "{}").unwrap();
         }
         let environment = settings.environment("t3").unwrap();
         let wrote = applied(

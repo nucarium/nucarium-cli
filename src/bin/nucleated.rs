@@ -4,7 +4,6 @@ use nucleate::driver::inside;
 use nucleate::envelope::rfc3339;
 use nucleate::settings::{self, Settings};
 use nucleate::{agent, config, config_sync, daemon, hook, housekeeping, pause, repos, status};
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -299,9 +298,10 @@ fn init(
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    // Only its owner may change it: the daemon reads no config that others
-    // can write, whatever the umask.
+    // Only its owner may change either: the daemon reads no config that
+    // others can write, or that is in a folder others can write, whatever
+    // the umask.
+    nucleate::paths::create_private_dir(dir)?;
     nucleate::paths::write_private(&path, text.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     settings::load_from(&path)?;

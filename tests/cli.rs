@@ -559,8 +559,7 @@ fn a_seed_is_never_written_through_a_link_the_repo_commits() {
     f.git(&f.upstream, &["add", "-A"]);
     f.git(&f.upstream, &["commit", "-q", "-m", "links"]);
     f.git(&f.bare(), &["fetch", "-q", "origin"]);
-    // Kept by the repo's name alone, as before owner folders.
-    let seeds = f.root.join(".seeds").join("demo");
+    let seeds = f.root.join(".seeds").join("_").join("demo");
     fs::create_dir_all(seeds.join("config")).unwrap();
     fs::write(seeds.join(".env"), "SECRET=1\n").unwrap();
     fs::write(seeds.join("config/local.yml"), "local: true\n").unwrap();
@@ -910,21 +909,138 @@ fn adding_a_repo_checks_out_inside_the_session_while_a_link_is_swapped_in_and_ou
 }
 
 #[test]
-fn without_a_seeds_folder_a_checkout_a_link_sent_elsewhere_is_refused() {
+fn without_a_seeds_folder_nothing_is_checked_out() {
     let f = Fixture::new();
-    fs::remove_dir(f.root.join(".seeds")).unwrap();
     let session = f.session_with_demo("s1");
-    let outside = f.home.join("outside");
-    fs::create_dir_all(&outside).unwrap();
-    fs::create_dir_all(session.join(".subworktrees")).unwrap();
-    let bin = racing_git(&f, &session.join(".subworktrees"), &outside);
+    fs::remove_dir_all(f.root.join(".seeds")).unwrap();
+    let before = f.git(&f.bare(), &["worktree", "list", "--porcelain"]);
 
     let payload = format!(
         r#"{{"name":"helper","cwd":"{}"}}"#,
         session.join("demo").display()
     );
-    let mut command = f.command(&f.root, &["hook-create"]);
-    with_path_first(&mut command, &bin);
+    let out = f.with_stdin(&f.root, &["hook-create"], &payload);
+
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains(".checkouts"), "{said}");
+    assert!(!session.join(".subworktrees").join("helper-demo").exists());
+    assert_eq!(
+        f.git(&f.bare(), &["worktree", "list", "--porcelain"]),
+        before
+    );
+    assert_eq!(
+        f.git(&f.bare(), &["branch", "--list", "workspace/helper"]),
+        ""
+    );
+}
+
+#[test]
+fn a_nucleus_whose_seeds_cannot_be_written_checks_out_where_its_config_says() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let config = f.home.join(".config").join("nucleate");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "checkouts = \".worktrees/.checkouts\"\n",
+    )
+    .unwrap();
+    let session = f.session_with_demo("s1");
+    // As a read-only mount of it has it.
+    let seeds = f.root.join(".seeds");
+    fs::set_permissions(&seeds, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let payload = format!(
+        r#"{{"name":"helper","cwd":"{}"}}"#,
+        session.join("demo").display()
+    );
+    let hook = f.with_stdin(&f.root, &["hook-create"], &payload);
+    let created = f.run(&f.root, &["create-session", "s2", "demo"]);
+    fs::set_permissions(&seeds, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        hook.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hook.stderr)
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(session
+        .join(".subworktrees")
+        .join("helper-demo")
+        .join("README.md")
+        .is_file());
+    assert!(f.session("s2").join("demo").join("README.md").is_file());
+    assert!(!seeds.join(".checkouts").exists());
+    let checkouts = f.root.join(".worktrees").join(".checkouts");
+    assert!(fs::read_dir(&checkouts).unwrap().next().is_none());
+}
+
+#[test]
+fn a_checkouts_folder_outside_the_nucleus_is_refused() {
+    let f = Fixture::new();
+    let config = f.home.join(".config").join("nucleate");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "checkouts = \"../elsewhere\"\n").unwrap();
+
+    let out = f.run(&f.root, &["create-session", "s1", "demo"]);
+
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("checkouts"), "{said}");
+    assert!(!f.session("s1").exists());
+    assert!(!f.root.parent().unwrap().join("elsewhere").exists());
+}
+
+#[test]
+fn a_checkouts_folder_that_holds_or_is_in_the_nucleus_own_folders_is_refused() {
+    let f = Fixture::new();
+    let config = f.home.join(".config").join("nucleate");
+    fs::create_dir_all(&config).unwrap();
+    for value in [
+        ".worktrees",
+        ".seeds",
+        ".repos",
+        ".repos/.checkouts",
+        ".worktrees/s1",
+        ".worktrees/s1/.checkouts",
+        ".seeds/octo",
+        ".seeds/web/.checkouts",
+    ] {
+        fs::write(
+            config.join("config.toml"),
+            format!("checkouts = \"{value}\"\n"),
+        )
+        .unwrap();
+
+        let out = f.run(&f.root, &["create-session", "s1", "demo"]);
+
+        assert!(!out.status.success(), "{value} was taken");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(value), "{said}");
+        assert!(!f.session("s1").exists());
+    }
+    for value in [".worktrees/.checkouts", ".seeds/.checkouts", "staging"] {
+        fs::write(
+            config.join("config.toml"),
+            format!("checkouts = \"{value}\"\n"),
+        )
+        .unwrap();
+        let name = format!("s{}", value.len());
+
+        f.ok(&f.root, &["create-session", &name, "demo"]);
+
+        assert!(f.session(&name).join("demo").join("README.md").is_file());
+    }
+}
+
+/// Wait for `command` to finish, for a minute at most.
+fn finished_within_a_minute(mut command: Command, payload: &str) -> Output {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -937,9 +1053,47 @@ fn without_a_seeds_folder_a_checkout_a_link_sent_elsewhere_is_refused() {
         .unwrap()
         .write_all(payload.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("still waiting after a minute");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_lock_someone_else_holds_in_the_checkouts_folder_is_not_waited_for() {
+    let f = Fixture::new();
+    let checkout = f.session_with_demo("s1").join("demo");
+    let checkouts = f.root.join(".seeds").join(".checkouts");
+    // A session holds the folder, and a stopped checkout's folder in it,
+    // locked.
+    let stopped = checkouts.join(".checkout.1.0.0123456789abcdef.tmp");
+    fs::create_dir_all(&stopped).unwrap();
+    let above = nucleate::paths::Dir::open(&checkouts, false).unwrap();
+    assert!(above.lock(true, false).unwrap());
+    let held = nucleate::paths::Dir::open(&stopped, false).unwrap();
+    assert!(held.lock(true, false).unwrap());
+
+    let payload = format!(r#"{{"name":"helper","cwd":"{}"}}"#, checkout.display());
+    let out = finished_within_a_minute(f.command(&f.root, &["hook-create"]), &payload);
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let made = f.session("s1").join(".subworktrees").join("helper-demo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        made.display().to_string()
+    );
+    assert!(made.join("README.md").is_file());
+    // The folder held is left for a later sweep.
+    assert!(stopped.is_dir());
 }
 
 #[test]

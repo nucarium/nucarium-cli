@@ -58,7 +58,7 @@ Everything lives under one workspace root:
     <repo>/                a linked worktree on branch workspace/<session>
   .seeds/<owner>/<repo>/   untracked files to copy into new worktrees
   .seeds/_/<repo>/         the same, for a repo with no GitHub owner
-  .seeds/.checkouts/       where a new worktree is checked out before it moves to its session
+  .seeds/.checkouts/       where a new worktree is checked out before it moves to its session (checkouts in the config)
 ```
 
 Create a nucleus and make a repository available:
@@ -221,6 +221,12 @@ root = "/home/agent/work"
 github_token_file = "/run/agent-tokens/github"
 # Session branches are named <branch_prefix>/<session>. Default: "workspace".
 branch_prefix = "workspace"
+# Where a new worktree is checked out before it moves into its session: a
+# folder in the nucleus, from its root, that sessions cannot write, on the
+# same mount as .worktrees. Not .repos, .worktrees or .seeds, and not in
+# .repos, a session or a seed folder. Default: ".seeds/.checkouts". In a
+# container whose sessions run with no sandbox, ".worktrees/.checkouts".
+checkouts = ".seeds/.checkouts"
 ```
 
 ## Seed files
@@ -233,8 +239,10 @@ anywhere but GitHub), which only you populate (an `.env`, say). No seed, no
 copy, no error.
 
 Seeds in `<root>/.seeds/<repo>/`, from before owner folders, are still copied,
-but only while the nucleus has one repo of that name. Move them to the owner's
-folder.
+but only while the nucleus has one repo of that name and the folder cannot be
+an owner's: not `_`, no other folder of that name in another case, and, for a
+name an owner could have, no folder in it but dotfolders such as `.vscode`.
+Move them to the owner's folder.
 
 A seed is never written through a link the repository commits: a committed
 link where a seed file goes is replaced by the file, and a seed whose folder is
@@ -383,10 +391,11 @@ anyone else can read or write: they say so and behave as if the box were not
 signed in. Signing in again for another account drops every event still
 waiting to be sent: what was recorded for one account never reaches another.
 
-`nucleated` reads its config file only while it is this user's or root's and
-no one else can write it; its group may only when that group is the user's
-own, with no one else in it. Until then it keeps the config it had, or does
-not start. `nucleated init` writes it mode 600. No request `nucleated` makes
+`nucleated` reads its config file only while it and its folder are this
+user's or root's and neither its group nor anyone else can write them. Until
+then it keeps the config it had, or does not start, and says which to fix
+with `chmod go-w`. `nucleated init` writes the file mode 600, and makes its
+folder mode 700 when there is none. No request `nucleated` makes
 to Watch, GitHub or `[notify]`, and no fetch or push it has git make over
 https, goes through a proxy unless the config's `proxy` names one:
 `HTTPS_PROXY` and its kin, and a proxy your own git config names, as
@@ -604,11 +613,10 @@ and all mode 600:
 
 | Path | Holds |
 |---|---|
-| `spool/<event_id>.json` | One event waiting to be sent. Written to a temporary name and renamed. Deleted once Watch has it. Host environments and the daemon write here. |
+| `spool/<event_id>.json` | One event waiting to be sent. Written to a temporary name and renamed. Deleted once Watch has it. Host environments' hooks write here. |
 | `spool/rejected/` | Events from `spool/` that Watch refused, set aside before they went to `spools/.rejected/`. Counted and kept for `max_age`, never retried; nothing new goes here. |
 | `spools/<environment>/<event_id>.json` | The same, from a container environment's hook: each container has its own folder, mounted where `spool/` would be. |
-| `spools/.daemon/<event_id>.json` | The same, written by the daemon itself: the end of a session whose agent process has gone. No container has it mounted. |
-| `spools/.spoken/<environment>` | An empty file: that container has written its own folder, and `spool/` no longer speaks for it. |
+| `spools/.daemon/<event_id>.json` | The same, written by the daemon itself: what its drivers' looks find, what a session left behind, and the end of a session whose agent process has gone. No container has it mounted. |
 | `account.json` | The API and the machine id the box last reported to, so that events recorded for one account are never sent to another. |
 | `spools/.rejected/` | Events from `spool/` and those folders that Watch refused or that are not records. Kept for `max_age`, never retried. No container has it mounted. |
 | `sessions/<environment>/<session_id>.json` | What the box knows about each session: status, since when, repos, branch, when an event for it was last sent, and the agent process its hooks last ran from. `nucleated status` reads these. |
@@ -732,6 +740,8 @@ NAME` in every command, and its payload is read only by that agent's adapter.
 The environment is then looked for among those that run that agent, by that
 agent's own config-folder variable or by folder. An environment watched
 through a driver takes any agent's hooks that are run from inside its folder.
+On the host such a hook writes nothing: the driver's looks say what runs
+there.
 
 Each agent has one adapter, in a file of its own under `src/agent/`:
 
@@ -1325,10 +1335,11 @@ The hook writes one file per event. In a container environment that file is
 in the container's own spool folder, `spools/<environment>/`; elsewhere it is
 in `spool/`. The daemon reads both, and reads each container's folder as
 something the container controls: regular files only, never through a link,
-none larger than 64 KiB, and a record only for that folder's environment. A
-container started before its own folder existed goes on writing `spool/`
-until it restarts; once it has written its own folder, `spool/` no longer
-speaks for it. `spool/` speaks only for the environments in the config. A
+none larger than 64 KiB, and a record only for that folder's environment.
+`spool/` speaks only for host environments with no driver; a record there for
+any other environment is removed. A container started before its own folder
+existed is not heard until it restarts. The daemon writes what it learns from
+drivers, and what sessions left, to its own folder, `spools/.daemon/`. A
 record is taken only with an id this program makes, from no more than five
 minutes ahead of the daemon's clock and no older than `max_age`. The daemon
 sends "needs input" events as
@@ -1554,6 +1565,11 @@ there:
   choosing: their config is checked, and where they point is not, unless the
   driver runs in a container. Then they must point inside the folders of the
   environments in that container.
+- It checks a new worktree out in the checkouts folder (`.seeds/.checkouts`
+  unless the config names another) and moves it into its session. When that
+  folder cannot be made or written, has a link on its way, or is on another
+  volume than `.worktrees`, nothing is checked out. A folder a checkout
+  stopped part way leaves there is removed later; nothing else there is.
 - It follows no link in place of `.worktrees` or of a session folder, and
   reads a session's manifest only up to 1 MiB and never through a link. It
   writes a session's manifest and `AGENTS.md` as new files put in place of

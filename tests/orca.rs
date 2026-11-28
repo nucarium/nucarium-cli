@@ -178,7 +178,7 @@ impl Orca {
 
 /// The events in the spool from `skip` on, as (session, type).
 fn spooled(rig: &Rig, skip: usize) -> Vec<(String, String)> {
-    rig.spooled()
+    rig.spooled_by_daemon()
         .iter()
         .skip(skip)
         .map(|record| {
@@ -202,7 +202,7 @@ fn events(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 /// The one spooled event of this session and type.
 fn the_event(rig: &Rig, session: &str, kind: &str) -> Value {
     let found: Vec<Value> = rig
-        .spooled()
+        .spooled_by_daemon()
         .into_iter()
         .map(|record| record["event"].clone())
         .filter(|event| event["session_id"] == session && event["type"] == kind)
@@ -274,7 +274,7 @@ fn with_no_orca_there_the_environment_is_alive_and_nothing_else_is_said() {
     let memory = orca.look();
     assert_eq!(memory.condition, Condition::Absent);
     assert!(memory.sessions.is_empty());
-    assert!(rig.spooled().is_empty());
+    assert!(rig.spooled_by_daemon().is_empty());
 
     gate::tick(rig);
     let beat = gate::said(&mock);
@@ -357,7 +357,7 @@ fn each_agent_orca_lists_is_reported_by_its_state_and_one_command_is_all_that_is
     row(&mut answer, AMP)["mainAgent"]["outcome"] = json!("cancellation");
     row(&mut answer, PI)["restoredUnconfirmed"] = json!(false);
     orca.answers(&answer);
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
     orca.look();
     assert_eq!(
         spooled(rig, before),
@@ -378,7 +378,7 @@ fn each_agent_orca_lists_is_reported_by_its_state_and_one_command_is_all_that_is
     // An agent Orca stops listing is over once a second whole list agrees.
     close(&mut answer, CODEX);
     orca.answers(&answer);
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
     orca.look();
     assert_eq!(spooled(rig, before), events(&[]));
     orca.look();
@@ -438,7 +438,7 @@ fn on_a_box_that_sends_names_an_agent_is_named_by_its_conversation_and_nothing_e
         orca.answers(&answer);
         assert_eq!(orca.look().condition, Condition::Ok);
         let names: Vec<(String, Option<String>)> = rig
-            .spooled()
+            .spooled_by_daemon()
             .iter()
             .map(|record| {
                 let event = &record["event"];
@@ -457,7 +457,7 @@ fn on_a_box_that_sends_names_an_agent_is_named_by_its_conversation_and_nothing_e
                 "{id}, names on: {on}"
             );
         }
-        let spool = serde_json::to_string(&rig.spooled()).unwrap();
+        let spool = serde_json::to_string(&rig.spooled_by_daemon()).unwrap();
         assert!(!spool.contains("Login page performance"));
     }
 }
@@ -470,7 +470,7 @@ fn a_working_agent_is_heard_from_while_orca_says_it_is_doing_things() {
     orca.answers(&answer);
     let start = SystemTime::now();
     orca.look_at(start);
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
 
     // Orca moves `updatedAt` on with each tool and prompt. Within a beat of
     // the last word that is not news.
@@ -496,7 +496,7 @@ fn a_list_orca_cut_short_ends_no_session() {
     let mut answer = plain(&orca);
     orca.answers(&answer);
     orca.look();
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
 
     close(&mut answer, CLAUDE);
     answer["result"]["truncated"] = json!(true);
@@ -532,7 +532,7 @@ fn an_orca_that_fails_or_answers_something_else_changes_nothing_but_a_word() {
     let mut answer = plain(&orca);
     orca.answers(&answer);
     let known = orca.look().sessions;
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
     let mut looks = 1;
 
     let refusal = json!({
@@ -646,7 +646,7 @@ fn an_orca_that_fails_or_answers_something_else_changes_nothing_but_a_word() {
     row(&mut answer, CLAUDE)["mainAgent"]["state"] = json!("waiting");
     orca.answers(&answer);
     orca.stand_in("cat \"$ANSWER\"");
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
     assert_eq!(orca.look().condition, Condition::Ok);
     assert_eq!(spooled(rig, before), events(&[(CLAUDE, "input_prompt")]));
     orca.assert_only_asked(looks + 1);
@@ -662,7 +662,7 @@ fn an_orca_that_hangs_is_stopped_within_the_limit_and_is_no_answer() {
     let memory = orca.look();
     assert_eq!(memory.condition, Condition::Timeout);
     assert!(memory.sessions.is_empty());
-    assert!(orca.rig.spooled().is_empty());
+    assert!(orca.rig.spooled_by_daemon().is_empty());
     assert!(started.elapsed() < driver::LOOK_LIMIT + Duration::from_secs(3));
     orca.assert_only_asked(1);
 }
@@ -725,7 +725,7 @@ fn an_agent_whose_own_hook_reports_it_is_left_to_the_hook() {
     // The hook's session ends, and Orca's view of the agent is the only one.
     hook(rig, "SessionEnd", &inside);
     gate::tick(rig);
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
     orca.look();
     assert_eq!(
         spooled(rig, before),
@@ -785,7 +785,7 @@ fn one_agents_hook_stands_in_for_that_agent_and_not_for_another_kind_beside_it()
     // Orca shows that Codex blocked on its owner, and its hook has said no
     // such thing. What the owner needs to hear is not taken back on the
     // hook's word that it is there.
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
     let memory = orca.look();
     assert_eq!(spooled(rig, before), events(&[]));
     assert!(memory.sessions.contains_key(beside));
@@ -1179,7 +1179,7 @@ fn no_content_orca_hands_over_reaches_the_wire_the_disk_or_the_status() {
     fs::create_dir_all(&inside).unwrap();
     hook(rig, "UserPromptSubmit", &inside);
     gate::tick(rig);
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
     orca.look();
     assert_eq!(spooled(rig, before), events(&[(&id('1'), "session_end")]));
 

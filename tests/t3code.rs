@@ -273,7 +273,7 @@ fn look(rig: &Rig) -> Memory {
 /// types in the order they were written.
 fn told(rig: &Rig, from: usize) -> BTreeMap<String, Vec<String>> {
     let mut by_session: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for record in rig.spooled().iter().skip(from) {
+    for record in rig.spooled_by_daemon().iter().skip(from) {
         assert_eq!(record["event"]["env_id"], "t3");
         by_session
             .entry(record["event"]["session_id"].as_str().unwrap().to_string())
@@ -297,7 +297,7 @@ fn expect(pairs: &[(&str, &str)]) -> BTreeMap<String, Vec<String>> {
 }
 
 fn spooled_for(rig: &Rig, session: &str, kind: &str) -> Value {
-    rig.spooled()
+    rig.spooled_by_daemon()
         .into_iter()
         .find(|record| record["event"]["session_id"] == session && record["event"]["type"] == kind)
         .unwrap_or_else(|| panic!("no {kind} for {session}"))
@@ -321,7 +321,7 @@ fn with_no_t3_code_server_there_the_environment_is_alive_and_nothing_else_is_sai
     let memory = look(&rig);
     assert_eq!(memory.condition, Condition::Absent);
     assert!(memory.sessions.is_empty());
-    assert!(rig.spooled().is_empty());
+    assert!(rig.spooled_by_daemon().is_empty());
 
     gate::tick(&rig);
     let beat = gate::said(&mock);
@@ -415,7 +415,7 @@ fn each_thread_is_a_session_and_each_change_of_state_the_event_a_hook_would_have
     assert!(odd_reset["event"].get("limit_resets_at").is_none());
 
     // The second look: every thread has moved on.
-    let seen = rig.spooled().len();
+    let seen = rig.spooled_by_daemon().len();
     change(&mut fixture, "thread-working", words(COMPLETED));
     change(
         &mut fixture,
@@ -455,7 +455,7 @@ fn each_thread_is_a_session_and_each_change_of_state_the_event_a_hook_would_have
     );
 
     // The third: a thread missing from two looks in a row is over.
-    let seen = rig.spooled().len();
+    let seen = rig.spooled_by_daemon().len();
     let memory = look_at(&rig, at(40));
     assert_eq!(
         told(&rig, seen),
@@ -466,7 +466,7 @@ fn each_thread_is_a_session_and_each_change_of_state_the_event_a_hook_would_have
     // Later: a thread still working whose item count has grown is heard
     // from once in a while, one that has not grown is not, and a deleted
     // thread's id seen live again is a new session.
-    let seen = rig.spooled().len();
+    let seen = rig.spooled_by_daemon().len();
     change(&mut fixture, "thread-checkout", json!({ "itemCount": 40 }));
     let mut alive = words(RUNNING);
     alive["deletedAt"] = Value::Null;
@@ -625,7 +625,7 @@ fn an_absent_or_unhappy_server_changes_a_word_and_nothing_else() {
     rig.sign_in(&mock.url);
     let good = look(&rig);
     assert_eq!(good.condition, Condition::Ok);
-    let spooled = rig.spooled().len();
+    let spooled = rig.spooled_by_daemon().len();
     assert!(spooled > 0);
 
     // After each: the word, no event, and every session as it was.
@@ -634,7 +634,7 @@ fn an_absent_or_unhappy_server_changes_a_word_and_nothing_else() {
         assert_eq!(memory.condition, word, "{why}");
         assert_eq!(memory.sessions, good.sessions, "{why}");
         assert_eq!(memory.link_ref, good.link_ref, "{why}");
-        assert_eq!(rig.spooled().len(), spooled, "{why}");
+        assert_eq!(rig.spooled_by_daemon().len(), spooled, "{why}");
     };
     let recovers = |why: &str| {
         t3.answer_descriptor(200, ENVIRONMENT);
@@ -642,7 +642,7 @@ fn an_absent_or_unhappy_server_changes_a_word_and_nothing_else() {
         let memory = look(&rig);
         assert_eq!(memory.condition, Condition::Ok, "{why}");
         assert_eq!(memory.sessions, good.sessions, "{why}");
-        assert_eq!(rig.spooled().len(), spooled, "{why}");
+        assert_eq!(rig.spooled_by_daemon().len(), spooled, "{why}");
     };
 
     t3.answer_shell(401, json!({ "_tag": "EnvironmentAuthInvalidError" }));
@@ -687,7 +687,7 @@ fn an_absent_or_unhappy_server_changes_a_word_and_nothing_else() {
         assert_eq!(memory.condition, Condition::Ok);
         assert!(memory.sessions.contains_key("thread-working"));
     }
-    assert_eq!(rig.spooled().len(), spooled);
+    assert_eq!(rig.spooled_by_daemon().len(), spooled);
     recovers("a partial list");
 
     // A newer protocol: the descriptor says so, and the shell is not asked.
@@ -809,9 +809,9 @@ fn an_agent_whose_own_hook_reports_it_is_not_reported_again_as_its_thread() {
     let memory = look(&rig);
     assert!(!memory.sessions.contains_key("thread-working"));
     assert_eq!(told(&rig, 0), expect(&[("thread-working", "session_end")]));
-    let after = rig.spooled().len();
+    let after = rig.spooled_by_daemon().len();
     look(&rig);
-    assert_eq!(rig.spooled().len(), after);
+    assert_eq!(rig.spooled_by_daemon().len(), after);
 
     // A thread whose agent's hook is heard before the driver lists it is
     // never the driver's to report.
@@ -820,7 +820,7 @@ fn an_agent_whose_own_hook_reports_it_is_not_reported_again_as_its_thread() {
     t3.answer_shell(200, &fixture);
     let memory = look(&rig);
     assert!(!memory.sessions.contains_key("thread-late"));
-    assert!(rig.spooled().is_empty());
+    assert!(rig.spooled_by_daemon().is_empty());
     // Every other thread is still the driver's.
     assert!(memory.sessions.contains_key("thread-permission"));
 }
@@ -859,11 +859,12 @@ fn a_hook_heard_from_the_shared_spool_or_another_container_does_not_hide_its_thr
     );
     assert_eq!(inside.status.code(), Some(0));
     gate::tick(&rig);
-    // Both sessions are known; neither claim counted.
+    // The shared spool does not speak for a container; neither claim
+    // counted.
     let settings = rig.settings();
     let store = nucleate::sessions::Store::new(&settings.state_dir);
     assert!(store.load("client-a", "claude-session-1").is_some());
-    assert!(store.load("client-a", "claude-session-2").is_some());
+    assert!(store.load("client-a", "claude-session-2").is_none());
     assert!(!rig.home.state_dir().join("claims").exists());
     let memory = look(&rig);
     assert!(memory.sessions.contains_key("thread-working"));
@@ -916,7 +917,7 @@ fn on_a_box_that_sends_names_a_thread_s_title_is_its_name_and_nothing_else_comes
     assert_eq!(look_at(&rig, at(0)).condition, Condition::Ok);
     // Every event carries its thread's title, and the sentinel is nowhere
     // else, though the fixture has it in every field there is.
-    let (names, leaks) = gate::names_and_leaks(&rig.spooled());
+    let (names, leaks) = gate::names_and_leaks(&rig.spooled_by_daemon());
     assert!(names.len() >= 20, "too few names: {}", names.len());
     assert!(names.iter().all(|name| name == &gate::mark("title")));
     assert!(!leaks, "content beside the name in the spool");
@@ -924,7 +925,7 @@ fn on_a_box_that_sends_names_a_thread_s_title_is_its_name_and_nothing_else_comes
     assert!(!memory.contains(MARK), "a name in the driver's memory");
 
     // A new title goes with the thread's next change, made to fit.
-    let before = rig.spooled().len();
+    let before = rig.spooled_by_daemon().len();
     change(&mut fixture, "thread-working", words(COMPLETED));
     change(
         &mut fixture,
@@ -934,7 +935,7 @@ fn on_a_box_that_sends_names_a_thread_s_title_is_its_name_and_nothing_else_comes
     t3.answer_shell(200, &fixture);
     look_at(&rig, at(20));
     let renamed: Vec<Value> = rig
-        .spooled()
+        .spooled_by_daemon()
         .into_iter()
         .skip(before)
         .filter(|record| record["event"]["session_id"] == "thread-working")
@@ -949,8 +950,8 @@ fn on_a_box_that_sends_names_a_thread_s_title_is_its_name_and_nothing_else_comes
 fn a_box_that_does_not_send_names_reads_no_thread_title() {
     let (rig, _t3, _fixture) = boxed(Rig::new());
     look(&rig);
-    let (names, leaks) = gate::names_and_leaks(&rig.spooled());
-    assert!(!rig.spooled().is_empty());
+    let (names, leaks) = gate::names_and_leaks(&rig.spooled_by_daemon());
+    assert!(!rig.spooled_by_daemon().is_empty());
     assert_eq!(names, Vec::<String>::new());
     assert!(!leaks);
 }
@@ -1055,7 +1056,7 @@ fn nothing_t3_code_says_beside_the_state_leaves_the_box_or_stays_on_it() {
     t3.answer_shell(200, &fixture);
     assert_eq!(look_at(&rig, at(400)).condition, Condition::Ok);
 
-    let spooled = rig.spooled();
+    let spooled = rig.spooled_by_daemon();
     let mut kinds: Vec<&str> = spooled
         .iter()
         .map(|record| record["event"]["type"].as_str().unwrap())

@@ -351,8 +351,8 @@ pub fn sample(settings: &Settings, now: SystemTime) -> (Heartbeat, Vec<(String, 
 /// Where a spool folder's records come from, and so whom they may speak for.
 #[derive(Debug, Clone, Copy)]
 enum Origin<'a> {
-    /// The shared folder: the host's hooks, the drivers' looks, and
-    /// containers started before their own folder existed.
+    /// The shared folder, which every host session can write: the hooks
+    /// of the host's environments with no driver.
     Shared,
     /// The daemon's own folder.
     Daemon,
@@ -809,13 +809,10 @@ impl Daemon {
 
     /// Whether `record` from `origin` may speak for the environment it
     /// names. An environment's own folder speaks for that environment, and
-    /// the daemon's for any environment of this box. The shared one speaks
-    /// for the host's environments, for the drivers', whose looks the daemon
-    /// writes there, and for what a session left behind, which only the
-    /// daemon's reporter says; for a container's hooks only until the
-    /// container has written its own folder: from then on it is started
-    /// with that folder in place of the shared one, and cannot write the
-    /// shared one at all.
+    /// the daemon's, where it writes its drivers' looks and what sessions
+    /// left behind, for any environment of this box. The shared one, which
+    /// every host session can write, speaks only for the host's
+    /// environments with no driver, whatever the record says it is.
     fn speaks_for(&self, origin: Origin<'_>, record: &Record) -> bool {
         let env_id = record.event.env_id.as_str();
         match origin {
@@ -825,10 +822,7 @@ impl Daemon {
                 .settings
                 .environment(env_id)
                 .is_some_and(|environment| {
-                    environment.container().is_none()
-                        || environment.driver.is_some()
-                        || record.event.kind == EventType::Outcome
-                        || !spool::has_spoken(&self.settings.state_dir, &environment.name)
+                    environment.container().is_none() && environment.driver.is_none()
                 }),
         }
     }
@@ -922,9 +916,6 @@ impl Daemon {
             if !spool::timely(&record, now_ms, self.settings.spool_max_age) {
                 spool.remove(&id);
                 continue;
-            }
-            if let Origin::Own(environment) = from {
-                spool::note_spoken(&self.settings.state_dir, &environment.name);
             }
             record.event.driver_env = None;
             record.event.driver_session = None;

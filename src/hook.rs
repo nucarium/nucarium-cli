@@ -317,6 +317,11 @@ pub fn record_as(
         limit_resets_at,
     } = allowlist::with_names(settings.session_names, || adapter.lifecycle(event, payload))?;
     let environment = named.or_else(|| located(settings, adapter, cwd.as_deref()))?;
+    // The daemon hears an environment on the host from the shared folder
+    // only when it has no driver: the driver's looks say what runs there.
+    if environment.driver.is_some() && environment.container().is_none() {
+        return None;
+    }
     let place = place(environment, cwd.as_deref());
     let draft = Draft {
         env_id: environment.name.clone(),

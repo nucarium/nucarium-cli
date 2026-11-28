@@ -184,7 +184,7 @@ fn a_look_is_the_boxs_own_nucleated_run_once_inside_the_environments_container()
         memory.sessions.keys().cloned().collect::<Vec<_>>(),
         [WORKING, WAITING]
     );
-    assert!(!rig.spooled().is_empty());
+    assert!(!rig.spooled_by_daemon().is_empty());
 
     let calls = rig.podman_calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
@@ -215,7 +215,7 @@ fn whatever_a_container_prints_in_place_of_an_answer_costs_one_short_look_and_sa
     let rig = &boxed.rig;
     assert_eq!(boxed.look().condition, Condition::Ok);
     let remembered = boxed.look().sessions;
-    let spooled = rig.spooled().len();
+    let spooled = rig.spooled_by_daemon().len();
 
     let home = &rig.home.dir;
     // Thirty thousand rows, each one a session that fits.
@@ -284,7 +284,7 @@ fn whatever_a_container_prints_in_place_of_an_answer_costs_one_short_look_and_sa
         );
         // Nothing is ended, started or said for a look that found nothing.
         assert_eq!(memory.sessions, remembered, "{what}");
-        assert_eq!(rig.spooled().len(), spooled, "{what}");
+        assert_eq!(rig.spooled_by_daemon().len(), spooled, "{what}");
     }
     // For each look it gave up on, late or for printing too much, the host
     // asked the engine which process is the container's first, to end the
@@ -506,7 +506,7 @@ fn planted_pipes_and_links_in_a_drivers_folder_cost_one_short_look() {
     assert!(took < LOOK_LIMIT, "{took:?}");
     assert_eq!(memory.sessions.len(), 2);
     // Each is reported, and nothing is said of where it works.
-    for record in boxed.rig.spooled() {
+    for record in boxed.rig.spooled_by_daemon() {
         assert!(record["event"].get("repos").is_none(), "{record}");
         assert!(record["event"].get("branch").is_none(), "{record}");
     }
@@ -631,7 +631,7 @@ fn nothing_a_look_hands_over_but_ids_words_and_numbers_reaches_the_wire_the_disk
         assert!(answer.to_string().contains(MARK), "{field}");
         fs::write(&file, answer.to_string()).unwrap();
         assert_eq!(boxed.look().condition, Condition::BadReply, "{field}");
-        assert!(rig.spooled().is_empty(), "{field}");
+        assert!(rig.spooled_by_daemon().is_empty(), "{field}");
     }
     // The answer as it should be is taken, and reaches Watch as ids, fixed
     // words and repo names.
@@ -639,7 +639,7 @@ fn nothing_a_look_hands_over_but_ids_words_and_numbers_reaches_the_wire_the_disk
     let memory = boxed.look();
     assert_eq!(memory.condition, Condition::Ok);
     assert_eq!(memory.link_ref.as_deref(), Some("orca-1"));
-    assert!(!rig.spooled().is_empty());
+    assert!(!rig.spooled_by_daemon().is_empty());
     gate::tick(rig);
     assert!(!mock.to(contract::EVENTS).is_empty());
     gate::assert_clean(rig, &mock);
