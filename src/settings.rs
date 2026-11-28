@@ -990,7 +990,8 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 impl Settings {
     /// Every file the daemon reads a secret from to use it itself: the Watch
     /// token and its `login.json`, each driver's token, each environment's
-    /// GitHub token and agent login. None of them is ever sent anywhere else.
+    /// GitHub token, whether this config or the workspace's names it, and
+    /// agent login. None of them is ever sent anywhere else.
     pub fn credential_files(&self) -> Vec<PathBuf> {
         let mut files = vec![
             self.token_file.clone(),
@@ -1007,6 +1008,16 @@ impl Settings {
                     .and_then(|driver| driver.token_file.clone()),
             );
             files.extend(environment.github_token_file.clone());
+            // The one the reporter sends to GitHub, which may come from the
+            // workspace's own config.
+            files.extend(
+                crate::config::for_root(
+                    &environment.root,
+                    environment.github_token_file.clone(),
+                    None,
+                )
+                .github_token_file,
+            );
             files.extend(
                 environment
                     .config_dir
