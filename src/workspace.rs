@@ -941,13 +941,16 @@ impl Workspace {
             })
             .and_then(|_| self.git.keep_remote(&bare, url))
             .and_then(|_| {
-                let fetch = [
+                // As every transfer names it, so that no remote of the
+                // repo's config named as the address is read in its place.
+                let named = git::Remote::At(url.to_string()).named()?;
+                let fetch = named.args(&[
                     "fetch",
                     "-q",
                     "--no-write-fetch-head",
-                    url,
+                    git::REMOTE,
                     transfer::BRANCHES,
-                ];
+                ]);
                 self.git.bare(&bare, &fetch)
             });
         if let Err(error) = fetched {

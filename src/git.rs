@@ -1605,20 +1605,22 @@ impl Guarded {
 
     /// Fail unless git takes `url`, from the repository at `dir`, where it
     /// takes it with the user's own config alone, from no repository: a
-    /// `url.*.insteadOf` rewrites an address, and a remote named as the
-    /// address is used in its place. A push is given the address as its
-    /// push address as well, which `pushInsteadOf` does not rewrite.
+    /// `url.*.insteadOf` rewrites an address. It is asked as every transfer
+    /// gives it, as a remote named for the call alone ([`Remote::named`]).
+    /// A push is given the address as its push address as well, which
+    /// `pushInsteadOf` does not rewrite.
     fn leads_to(&self, dir: &Path, bare: bool, pinned: &Pinned, url: &str) -> Result<()> {
-        let args = ["ls-remote", "--get-url", url];
+        let named = Remote::At(url.to_string()).named()?;
+        let args = named.args(&["ls-remote", "--get-url", REMOTE]);
         let mut here = self.based(Some(pinned));
         Self::locate(&mut here, dir, bare, pinned);
-        here.args(args);
+        here.args(&args);
         let here = self.collect(&mut here)?;
         if here.ok && here.stdout == url {
             return Ok(());
         }
         let mut anywhere = self.based(None);
-        anywhere.current_dir("/").args(args);
+        anywhere.current_dir("/").args(&args);
         let anywhere = self.collect(&mut anywhere)?;
         if !(here.ok && anywhere.ok && here.stdout == anywhere.stdout) {
             bail!(
@@ -1666,14 +1668,68 @@ pub enum Remote {
 }
 
 impl Remote {
-    /// What a fetch or a push names as where it goes.
-    pub fn arg(&self) -> &str {
-        match self {
-            Remote::Origin => "origin",
+    /// How a fetch, a push or a listing names where it goes: the settings
+    /// to give git before its command, and the name to give the command.
+    ///
+    /// A kept address is given as the address of a remote named for this
+    /// call alone, with a name no one could guess. Given as it is, git reads
+    /// a remote of the repository's own config named as the address in its
+    /// place, its address and the branches it fetches into alike, and a
+    /// session can add one between any check and git reading the config.
+    pub fn named(&self) -> Result<Named> {
+        let url = match self {
+            Remote::Origin => {
+                return Ok(Named {
+                    settings: Vec::new(),
+                    name: "origin".to_string(),
+                })
+            }
             Remote::At(url) => url,
-        }
+        };
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random)?;
+        let name = format!(
+            "nucleated-{}",
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        Ok(Named {
+            settings: vec!["-c".to_string(), format!("remote.{name}.url={url}")],
+            name,
+        })
     }
 }
+
+/// Where one call of git goes, as [`Remote::named`] gives it.
+pub struct Named {
+    /// `-c` settings, given before git's command.
+    pub settings: Vec<String>,
+    /// The remote's name, given to the command.
+    pub name: String,
+}
+
+impl Named {
+    /// git's arguments: the settings, then `args`, with `{remote}` in them
+    /// the remote's name.
+    pub fn args<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
+        self.settings
+            .iter()
+            .map(String::as_str)
+            .chain(args.iter().map(|arg| {
+                if *arg == REMOTE {
+                    self.name.as_str()
+                } else {
+                    arg
+                }
+            }))
+            .collect()
+    }
+}
+
+/// Where [`Named::args`] puts the remote's name.
+pub const REMOTE: &str = "{remote}";
 
 impl Guarded {
     /// The nucleus's repos folder, resolved, as its remotes are kept by:
@@ -2794,20 +2850,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let served = upstream(&root.join("served"));
+        plain_git(&served, &["commit", "-q", "--allow-empty", "-m", "served"]);
+        plain_git(&served, &["update-server-info"]);
         let url = serves(&served);
-        // A remote whose name is the kept address, which git reads in its
-        // place: one the check takes.
-        let kept = "git@192.0.2.1:web.git";
-        let (bare, git) = kept_at(&root, &url, kept, Path::new("/dev/null"));
-        plain_git(&bare, &["config", &format!("remote.{kept}.url"), &url]);
+        let elsewhere = upstream(&root.join("elsewhere"));
+        plain_git(&elsewhere, &["branch", "planted"]);
+        plain_git(&elsewhere, &["update-server-info"]);
+        let elsewhere = serves(&elsewhere);
+        let (bare, git) = kept_at(&root, &url, &url, Path::new("/dev/null"));
+        let main = plain_git(&bare, &["rev-parse", "refs/heads/main"]);
+        // A remote named as the kept address, which git reads in its place
+        // when it is given the address, and which the check takes: one that
+        // leads elsewhere, and one that fetches into the repo's own
+        // branches.
+        plain_git(&bare, &["config", &format!("remote.{url}.url"), &elsewhere]);
+        plain_git(
+            &bare,
+            &[
+                "config",
+                &format!("remote.{url}.fetch"),
+                "+refs/heads/*:refs/heads/*",
+            ],
+        );
         assert!(git.vet_bare(&bare).is_none());
         let fetched = transfer::fetch_all(&git, &bare, std::time::Duration::from_secs(30)).unwrap();
-        assert!(!fetched.ok);
-        assert!(
-            fetched.stderr.contains("changes where its remote is"),
-            "{}",
-            fetched.stderr
-        );
+        assert!(fetched.ok, "{}", fetched.stderr);
+        let has = |name: &str| {
+            std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(&bare)
+                .args(["show-ref", "--verify", "-q", name])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(has("refs/remotes/origin/main"));
+        assert!(!has("refs/remotes/origin/planted"));
+        assert!(!has("refs/heads/planted"));
+        assert_eq!(plain_git(&bare, &["rev-parse", "refs/heads/main"]), main);
+        let one = transfer::fetch_one(&git, &bare, "+refs/heads/*:refs/remotes/origin/*").unwrap();
+        assert!(one.ok, "{}", one.stderr);
+        assert!(!has("refs/remotes/origin/planted"));
+        assert_eq!(plain_git(&bare, &["rev-parse", "refs/heads/main"]), main);
 
         // The user's own config may send it elsewhere.
         let other = tempfile::tempdir().unwrap();

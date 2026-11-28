@@ -1527,7 +1527,9 @@ there:
   (see [Layout](#layout)), not to the one in its config. A repo's `credential.*`, `url.*`
   and `http.*` are not on the list: a fetch uses the agent user's own
   credential helper and `url.*.insteadOf` rewrites, from the global config
-  below, and never a repo's. Just before each fetch or push, git is asked
+  below, and never a repo's. Git is given the kept address as a remote named
+  for that one fetch or push, so no remote in a repo's config named as the
+  address is read in its place. Just before each fetch or push, git is asked
   where the kept address leads from the repo; if that is not where it leads
   with the global config alone, nothing is fetched or pushed. A push is given
   the kept address as its push address too, so `pushInsteadOf` does not
@@ -1619,9 +1621,9 @@ held up by it.
 The check runs just before each call, so a session that rewrites a repo's
 config, or adds a `commondir` or a link to a bare repo, between the check and
 git's own read of it could still slip past it. The settings on the command
-line, and the address kept for the repo, hold either way, and where the
-address leads is asked again just before a fetch or push; a filter, diff or
-merge driver or an `http.*` setting such a config names does not hold.
+line, and the address kept for the repo, hold either way; a filter, diff or
+merge driver, a `url.*.insteadOf` or an `http.*` setting such a config names
+does not.
 
 **Checking a box before enforcing.** A repo set up by hand or by another tool
 may hold a key that is not on the list (`submodule.*`, `pull.rebase`, `lfs.*`,
