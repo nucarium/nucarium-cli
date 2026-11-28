@@ -661,9 +661,10 @@ fn own_names() -> Vec<String> {
 fn host_of(rest: &str) -> Option<&str> {
     // Up to the first `/`, where git ends it for ssh, with nothing in it
     // that another reader ends it at instead: curl ends it at `?` or `#`,
-    // and some readers at `\\`.
+    // some readers at `\\`, and git decodes `%xx` in an ssh address before
+    // it looks for the host, so that `%2f` ends it too.
     let authority = rest.split('/').next()?;
-    if authority.contains(['?', '#', '\\', ' ']) {
+    if authority.contains(['?', '#', '\\', ' ', '%']) {
         return None;
     }
     let host = match authority.rsplit_once('@') {
@@ -2548,6 +2549,12 @@ mod tests {
             "ssh://evil.example#@127.0.0.1/web.git",
             "ssh://evil.example?@localhost/web.git",
             "https://evil.example?@github.com/web.git",
+            // A host that git, which decodes `%xx` before it finds the host,
+            // reads as this machine.
+            "ssh://127.0.0.1%2ftmp%2fa@192.0.2.1/web.git",
+            "ssh://localhost%2f@192.0.2.1/web.git",
+            "ssh://%6c%6fcalhost@192.0.2.1/web.git",
+            "https://127.0.0.1%2f@192.0.2.1/web.git",
             "git://example.com/web.git",
             "git+ssh://example.com/web.git",
             "HTTPS://github.com/octo/web.git",

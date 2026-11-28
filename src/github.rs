@@ -58,9 +58,10 @@ pub fn slug(url: &str) -> Option<(String, String)> {
                 return None;
             }
             // Up to the first `/`, with nothing in it that another reader
-            // of the address ends it at before the `@`.
+            // of the address ends it at before the `@`: `?`, `#`, `\\`, or
+            // a `%xx` that git decodes to one of them or to `/`.
             let (authority, path) = rest.split_once('/')?;
-            if authority.contains(['?', '#', '\\']) {
+            if authority.contains(['?', '#', '\\', '%']) {
                 return None;
             }
             let host = authority
@@ -396,6 +397,10 @@ mod tests {
             "https://evil.example#@github.com/octo/demo.git",
             "https://evil.example\\@github.com/octo/demo.git",
             "ssh://git@evil.example?@github.com/octo/demo.git",
+            // Where git decodes `%xx` and so ends the host before the `@`.
+            "ssh://evil.example%2f@github.com/octo/demo.git",
+            "https://evil.example%2f@github.com/octo/demo.git",
+            "git://evil.example%2f@github.com/octo/demo.git",
             // A path on this machine, as git reads one with a `/` before
             // the first `:`.
             "evil/x@github.com:octo/demo.git",
