@@ -8,3 +8,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # semantic-release, which release.yml installs from this lockfile.
+  - package-ecosystem: npm
+    directory: /.github/release
+    schedule:
+      interval: weekly
+    ignore:
+      # A new major can need a newer Node than release.yml sets up; move it
+      # by hand, with the node-version in release.yml.
+      - dependency-name: semantic-release
+        update-types: ["version-update:semver-major"]
