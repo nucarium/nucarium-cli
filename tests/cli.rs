@@ -304,6 +304,22 @@ fn lists_available_repos() {
 }
 
 #[test]
+fn a_flat_repo_with_a_name_nucleate_would_not_give_is_not_listed() {
+    let f = Fixture::new();
+    for name in ["-evil.git", ".hidden.git"] {
+        f.git(&f.root, &["init", "-q", "--bare", f.root.join(".repos").join(name).to_str().unwrap()]);
+    }
+    let available = f.ok(&f.root, &["available"]);
+    let names: Vec<&str> = available
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| repo["repo"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["demo"]);
+}
+
+#[test]
 fn finds_the_workspace_root_from_inside_it() {
     let f = Fixture::new();
     let mut command = f.command(&f.root.join(".worktrees"), &["available"]);

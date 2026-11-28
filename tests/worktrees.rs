@@ -555,6 +555,57 @@ fn a_result_the_box_cannot_read_is_sent_as_lost_and_then_forgotten() {
     assert_eq!(fs::read_dir(&results_dir).unwrap().count(), 0);
 }
 
+#[test]
+fn a_link_to_another_session_is_not_a_folder_and_is_never_cleaned_up() {
+    let rig = rig();
+    let worktree = rig.session("fix-login");
+    let sessions = rig.root.join(".worktrees");
+    std::os::unix::fs::symlink(sessions.join("fix-login"), sessions.join("alias")).unwrap();
+    // Reported once, under its own name.
+    count(&rig);
+    let taking = common::gate::watch_taking(&["worktrees"]);
+    rig.sign_in(&taking.url);
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    beats.beat();
+    let said = heartbeats(&taking).pop().unwrap();
+    let folders: Vec<&str> = said["environments"][0]["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| folder["folder"].as_str().unwrap())
+        .collect();
+    assert_eq!(folders, ["fix-login"]);
+    // Clean up of the link leaves the session it leads to.
+    let result = act(&rig, action("alias", "clean_up", false));
+    assert_eq!(result["outcome"], "refused");
+    assert_eq!(result["detail"], "It is not a session folder.");
+    assert!(worktree.is_dir());
+    assert!(sessions.join("fix-login/.workspace.json").is_file());
+}
+
+#[test]
+fn a_repo_is_reported_by_the_label_of_the_repo_it_is_a_worktree_of() {
+    let rig = Rig::new();
+    rig.session("fix-login");
+    // The session writes its own manifest, and claims another repo's name.
+    let manifest = rig.root.join(".worktrees/fix-login/.workspace.json");
+    let mut written: Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    written["repos"]["web"]["label"] = json!("victim/payroll");
+    fs::write(&manifest, written.to_string()).unwrap();
+    count(&rig);
+    let taking = common::gate::watch_taking(&["worktrees"]);
+    rig.sign_in(&taking.url);
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    beats.beat();
+    let said = heartbeats(&taking).pop().unwrap();
+    assert_eq!(
+        said["environments"][0]["worktrees"][0]["repos"][0]["repo"],
+        "web"
+    );
+}
+
 /// Whether a process works in a folder is read from /proc, so a folder can
 /// only be shown cleaned up where there is one.
 #[cfg(target_os = "linux")]

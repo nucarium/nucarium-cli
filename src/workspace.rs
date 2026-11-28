@@ -591,7 +591,7 @@ impl Workspace {
         {
             let path = entry.path();
             let file = entry.file_name().to_string_lossy().to_string();
-            let Some(name) = file.strip_suffix(".git") else {
+            let Some(name) = file.strip_suffix(".git").filter(|name| valid_name(name)) else {
                 continue;
             };
             if !self.listed(&path)? {
@@ -854,6 +854,9 @@ impl Workspace {
         };
         let mut found: Vec<(String, PathBuf)> = entries
             .flatten()
+            // A link here leads to a folder that is not this nucleus's to
+            // speak for or clean up, another session's say.
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
             .filter(|entry| entry.path().join(MANIFEST).is_file())
             .map(|entry| {
                 (
@@ -1493,10 +1496,12 @@ impl Workspace {
             let contains = self
                 .git
                 .try_bare(&info.bare, &["branch", "-r", "--contains", &tip.stdout])?;
-            if !contains.stdout.is_empty() || self.merged(&info.bare, &tip.stdout) {
+            // The manifest names the branch, and the session wrote it.
+            let deletable = valid_branch(&info.branch);
+            if deletable && (!contains.stdout.is_empty() || self.merged(&info.bare, &tip.stdout)) {
                 let _ = self
                     .git
-                    .try_bare(&info.bare, &["branch", "-D", &info.branch]);
+                    .try_bare(&info.bare, &["branch", "-D", "--", &info.branch]);
             }
         }
         Ok(())
@@ -1538,7 +1543,10 @@ impl Workspace {
     /// whose folder is gone is listed as it is; a link among the subagents'
     /// is not listed, and removing the session removes only the link.
     pub fn session_worktrees(&self, session: &Path) -> Result<Vec<(String, RepoInfo)>> {
-        let manifest = Self::load_manifest(session)?;
+        // A folder directly in this nucleus's `.worktrees`, not a link to
+        // another session, whose worktrees are not this one's to act on.
+        let held = self.hold_session(session)?;
+        let manifest = Self::load_manifest_in(&held, session)?;
         let session_real = session.canonicalize()?;
         let repos: Vec<(PathBuf, Available)> = self
             .available()?
@@ -1546,7 +1554,7 @@ impl Workspace {
             .filter_map(|item| Some((item.bare.canonicalize().ok()?, item)))
             .collect();
         let mut found: Vec<(String, RepoInfo)> = Vec::new();
-        for (name, info) in manifest.repos {
+        for (name, mut info) in manifest.repos {
             let here = info
                 .path
                 .parent()
@@ -1568,6 +1576,14 @@ impl Workspace {
                         bail!("{name}: its worktree is not of the repo the manifest names");
                     }
                 }
+            }
+            // Said by the label of the repo it is a worktree of, never by
+            // the one the session wrote, which could be any repo's.
+            let named = info.bare.canonicalize().ok();
+            if let Some((_, item)) = repos.iter().find(|(real, _)| Some(real) == named.as_ref()) {
+                info.label = item.label.clone();
+            } else if !info.label.eq_ignore_ascii_case(&name) {
+                info.label = String::new();
             }
             found.push((name, info));
         }
@@ -1674,9 +1690,12 @@ impl Workspace {
                 let known = match name.to_str() {
                     Some(MANIFEST) => file,
                     Some(AGENTS) => {
+                        // Read no further than the text it should hold, and
+                        // never through a link or from a pipe.
                         file && manifest.as_ref().is_some_and(|manifest| {
-                            fs::read_to_string(entry.path())
-                                .is_ok_and(|text| text == Self::agents_text(manifest))
+                            let expected = Self::agents_text(manifest);
+                            paths::read_plain(&entry.path(), expected.len() as u64)
+                                .is_ok_and(|text| text == expected)
                         })
                     }
                     Some(SUBWORKTREES) => dir,
@@ -2083,9 +2102,28 @@ mod tests {
             fs::read_to_string(session.join(AGENTS)).unwrap(),
             Workspace::agents_text(&written)
         );
-        // Nothing of the write is left behind.
-        assert!(!session.join(format!(".{MANIFEST}.{pid}.tmp")).exists());
-        assert!(!session.join(format!(".{AGENTS}.{pid}.tmp")).exists());
+        // Nothing of the write is left behind, and the links planted where
+        // a temporary file might have gone are left as they were.
+        let mut left: Vec<String> = fs::read_dir(&session)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        let planted = [
+            format!("{MANIFEST}.tmp"),
+            format!(".{MANIFEST}.{pid}.tmp"),
+            format!(".{AGENTS}.{pid}.tmp"),
+        ];
+        let mut expected: Vec<String> = [AGENTS.to_string(), MANIFEST.to_string()]
+            .into_iter()
+            .chain(planted.iter().cloned())
+            .collect();
+        expected.sort();
+        assert_eq!(left, expected);
+        for name in planted {
+            let meta = fs::symlink_metadata(session.join(name)).unwrap();
+            assert!(meta.file_type().is_symlink());
+        }
     }
 
     #[test]

@@ -1388,7 +1388,10 @@ fn run(
             Kind::CleanUp => ended(Outcome::Done, "It was already cleaned up."),
         };
     }
-    if Workspace::load_manifest(&path).is_err() {
+    // A link in `.worktrees` leads to a folder that is not this one, another
+    // session's say, and nothing is done to it.
+    let a_folder = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+    if !a_folder || Workspace::load_manifest(&path).is_err() {
         return ended(Outcome::Refused, "It is not a session folder.");
     }
     let Ok(worktrees) = worktrees_of(&workspace, &path) else {
