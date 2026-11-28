@@ -375,6 +375,40 @@ struct Account {
     api_url: String,
     #[serde(default)]
     machine_id: Option<String>,
+    /// A one-way digest of the token, to tell one token from another when
+    /// the login names no machine. Not the token, and nothing it could be
+    /// recovered from.
+    #[serde(default)]
+    token: Option<String>,
+}
+
+impl Account {
+    /// Whether events recorded while reporting as `self` may go to `now`:
+    /// the same API, and the same machine, or, where the login names none,
+    /// the same token.
+    fn same_as(&self, now: &Account) -> bool {
+        self.api_url == now.api_url
+            && match (&self.machine_id, &now.machine_id) {
+                (Some(before), Some(after)) => before == after,
+                (None, None) => self.token.is_some() && self.token == now.token,
+                _ => false,
+            }
+    }
+}
+
+/// The digest of a token kept in `account.json`: SHA-256 of the token
+/// behind a label of this file's own, so that it matches no digest of the
+/// token kept anywhere else.
+fn token_digest(token: &Token) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(b"nucleated account.json token\0");
+    context.update(token.expose().as_bytes());
+    context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn account_file(state_dir: &Path) -> PathBuf {
@@ -580,12 +614,8 @@ impl Daemon {
             });
         }
         let token = token.filter(|_| self.client.is_some());
-        if let (Some(_), Some(url)) = (&token, &api_url) {
-            let changed = self
-                .token
-                .as_ref()
-                .is_some_and(|old| Some(old) != token.as_ref());
-            self.forget_another_accounts_events(url, machine_id.as_deref(), changed);
+        if let (Some(token), Some(url)) = (&token, &api_url) {
+            self.forget_another_accounts_events(url, machine_id.as_deref(), token);
         }
         self.token = token;
         self.token_word = word;
@@ -1154,27 +1184,29 @@ impl Daemon {
 
     /// Events recorded while the box reported to one account are never sent
     /// to another. The account the box reports to is kept in the state
-    /// folder: the API and the machine Watch issued the token for. A login
-    /// to another one, or a new token that names no machine, drops every
-    /// event still waiting, in memory and in every spool folder. A new
-    /// token for the same machine keeps them.
+    /// folder: the API, the machine Watch issued the token for, and a digest
+    /// of the token. A login to another API or machine, or a new token that
+    /// names no machine, drops every event still waiting, in memory and in
+    /// every spool folder, whether the daemon was running at the time or
+    /// not. A new token for the same machine keeps them.
     fn forget_another_accounts_events(
         &mut self,
         api_url: &str,
         machine_id: Option<&str>,
-        token_changed: bool,
+        token: &Token,
     ) {
         let account = Account {
             api_url: api_url.to_string(),
             machine_id: machine_id.map(str::to_string),
+            token: Some(token_digest(token)),
         };
         let file = account_file(&self.settings.state_dir);
         let before: Option<Account> = paths::read_plain(&file, 4096)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok());
-        let another = before.as_ref().is_some_and(|before| {
-            *before != account || (account.machine_id.is_none() && token_changed)
-        });
+        let another = before
+            .as_ref()
+            .is_some_and(|before| !before.same_as(&account));
         if another {
             let mut dropped = 0usize;
             for (id, pending) in std::mem::take(&mut self.pending) {

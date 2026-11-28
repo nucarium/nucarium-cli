@@ -1468,6 +1468,72 @@ fn events_recorded_for_one_account_never_reach_another() {
     assert!(rig.spooled().is_empty());
 }
 
+/// Store `token` for `api_url` as `nucleate login --token-stdin` does: with
+/// no machine named.
+fn store_token_alone(rig: &Rig, api_url: &str, token: &str) {
+    use nucleate::credentials::{self, Login, Token};
+    std::thread::sleep(Duration::from_millis(1100));
+    credentials::store(
+        &rig.home.token_file(),
+        &Token::parse(token).unwrap(),
+        &Login {
+            api_url: api_url.to_string(),
+            ..Login::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_token_naming_no_machine_replaced_while_the_daemon_was_stopped_gets_nothing_from_before() {
+    let sessions_told = |mock: &Mock, from: usize| -> Vec<Value> {
+        batches(mock)[from..]
+            .concat()
+            .iter()
+            .map(|event| event["session_id"].clone())
+            .collect()
+    };
+    // Started again with the same token: what waits is still sent.
+    let rig = Rig::new();
+    let (mock, knobs) = api();
+    store_token_alone(&rig, &mock.url, TOKEN);
+    let start = Instant::now();
+    let mut daemon = Daemon::new(rig.settings(), timings());
+    daemon.tick(start);
+    knobs.events_status.store(503, Ordering::SeqCst);
+    needs_input(&rig, "kept");
+    daemon.tick(start + secs(1));
+    drop(daemon);
+    knobs.events_status.store(0, Ordering::SeqCst);
+    let before = batches(&mock).len();
+    let mut daemon = Daemon::new(rig.settings(), timings());
+    daemon.tick(start + secs(2));
+    daemon.tick(start + secs(40));
+    assert_eq!(sessions_told(&mock, before), [json!("kept")]);
+
+    // Stopped, signed in with another token, started again: nothing.
+    let rig = Rig::new();
+    let (mock, knobs) = api();
+    store_token_alone(&rig, &mock.url, TOKEN);
+    let mut daemon = Daemon::new(rig.settings(), timings());
+    daemon.tick(start);
+    knobs.events_status.store(503, Ordering::SeqCst);
+    needs_input(&rig, "first_accounts");
+    daemon.tick(start + secs(1));
+    assert_eq!(rig.spooled().len(), 1);
+    drop(daemon);
+    knobs.events_status.store(0, Ordering::SeqCst);
+    store_token_alone(&rig, &mock.url, "nuc_another_accounts_token_1");
+    let before = batches(&mock).len();
+    let mut daemon = Daemon::new(rig.settings(), timings());
+    daemon.tick(start + secs(2));
+    needs_input(&rig, "second_accounts");
+    daemon.tick(start + secs(3));
+    daemon.tick(start + secs(40));
+    assert_eq!(sessions_told(&mock, before), [json!("second_accounts")]);
+    assert!(rig.spooled().is_empty());
+}
+
 #[test]
 fn a_new_token_for_the_same_machine_keeps_what_is_waiting() {
     let rig = Rig::new();
