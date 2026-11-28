@@ -486,6 +486,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(settings: Settings, timings: Timings) -> Daemon {
+        watch::use_configured_proxy(settings.proxy.as_deref());
         Daemon {
             settings_stamp: modified(&settings.path),
             spool: Spool::shared(&settings.spool_dir, &settings.state_dir),
@@ -551,6 +552,7 @@ impl Daemon {
         match settings::load_from(&self.settings.path) {
             Ok(settings) => {
                 log("config changed; reloaded");
+                watch::use_configured_proxy(settings.proxy.as_deref());
                 self.spool = Spool::shared(&settings.spool_dir, &settings.state_dir);
                 self.own_spool = Spool::of_daemon(&settings.state_dir);
                 self.sessions = Store::new(&settings.state_dir);

@@ -1110,6 +1110,26 @@ pub fn configured_proxy(proxy: Option<&str>) -> Option<ureq::Proxy> {
     proxy.and_then(|proxy| ureq::Proxy::new(proxy).ok())
 }
 
+/// The proxy the daemon's config names, for the requests this process makes
+/// that are built without the config at hand. Unset outside the daemon.
+static PROCESS_PROXY: std::sync::RwLock<Option<Option<String>>> = std::sync::RwLock::new(None);
+
+/// From now on, in this process, a request built without the config uses
+/// the proxy the config names, and none when it names none.
+pub fn use_configured_proxy(proxy: Option<&str>) {
+    if let Ok(mut held) = PROCESS_PROXY.write() {
+        *held = Some(proxy.map(str::to_string));
+    }
+}
+
+/// The proxy for a request built without the config: in the daemon, the
+/// one its config names or none; elsewhere `None`, ureq's own choice.
+pub fn process_proxy() -> Option<Option<ureq::Proxy>> {
+    let held = PROCESS_PROXY.read().ok()?;
+    held.as_ref()
+        .map(|proxy| configured_proxy(proxy.as_deref()))
+}
+
 fn transport(error: ureq::Error) -> ApiError {
     match error {
         ureq::Error::BadUri(_) | ureq::Error::Http(_) | ureq::Error::Protocol(_) => {
