@@ -1114,9 +1114,12 @@ impl Workspace {
     /// while this nucleus has no other repo of that name and no owner
     /// folder of that name, so that it can be meant for no other.
     fn seed_root(&self, item: &Available) -> Result<Option<PathBuf>> {
+        // A label read from a remote's address is a key only when it is a
+        // name an owner folder and a repo folder may have.
         let (owner, name) = item
             .label
             .split_once('/')
+            .filter(|(owner, name)| layout::valid_owner(owner) && valid_name(name))
             .unwrap_or((layout::NO_OWNER, item.repo.as_str()));
         let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
         let keyed = self.seeds_dir.join(owner).join(name);
@@ -1170,13 +1173,17 @@ impl Workspace {
             );
             for source in glob::glob(&full)?.flatten() {
                 let relative = source.strip_prefix(&seed_root)?;
-                let parts: Vec<&str> = relative
+                // A name that is not text skips the whole seed.
+                let Some(parts) = relative
                     .components()
-                    .filter_map(|part| match part {
+                    .map(|part| match part {
                         Component::Normal(part) => part.to_str(),
                         _ => None,
                     })
-                    .collect();
+                    .collect::<Option<Vec<&str>>>()
+                else {
+                    continue;
+                };
                 let Some((name, above)) = parts.split_last() else {
                     continue;
                 };
@@ -2231,6 +2238,46 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>(),
         }
+    }
+
+    #[test]
+    fn a_label_read_from_a_remote_is_never_a_path_to_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (workspace, _) = nucleus(&root);
+        let bare = root.join(".repos").join("demo.git");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "--bare", bare.to_str().unwrap()]);
+        let bare_arg = format!("--git-dir={}", bare.display());
+        git(&[
+            &bare_arg,
+            "config",
+            "remote.origin.url",
+            "https://github.com/../x",
+        ]);
+        // Outside `.seeds`, where `.seeds/../x` leads.
+        fs::create_dir_all(root.join(".seeds")).unwrap();
+        fs::create_dir_all(root.join("x")).unwrap();
+        fs::write(root.join("x").join(".env"), "SECRET=1\n").unwrap();
+        let item = workspace
+            .available()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.repo == "demo")
+            .unwrap();
+        assert_eq!(workspace.seed_root(&item).unwrap(), None);
     }
 
     #[test]
