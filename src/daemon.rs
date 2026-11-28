@@ -15,7 +15,7 @@
 use crate::credentials::{self, Stored, Token};
 use crate::envelope::{self, rfc3339, unix_ms, Draft, Envelope, EventType};
 use crate::health;
-use crate::notifier::{Notifier, Waiting};
+use crate::notifier::{Notifier, Outbound, Waiting};
 use crate::process::{self, Identity};
 use crate::reporter::{self, Counts};
 use crate::repos::{self, Nucleus};
@@ -23,7 +23,7 @@ use crate::sessions::{self, Status, Store};
 use crate::settings::{self, Environment, Settings, Target};
 use crate::spool::{self, Record, Spool, Unread};
 use crate::watch::{
-    ApiError, Client, EnvironmentReport, Heartbeat, MachineHealth, Taken, UnsavedReport,
+    self, ApiError, Client, EnvironmentReport, Heartbeat, MachineHealth, Taken, UnsavedReport,
 };
 use crate::{agent, config_sync, driver, housekeeping, paths, pause, setup, usage, worktrees};
 use anyhow::Result;
@@ -174,6 +174,14 @@ pub(crate) fn jittered(wait: Duration, jitter: bool) -> Duration {
     let mut byte = [0u8; 1];
     let _ = getrandom::fill(&mut byte);
     wait + wait.mul_f64(f64::from(byte[0]) / 255.0 * 0.2)
+}
+
+/// `wait` after `now`, as far as the clock can count: a wait too long for it
+/// is taken as the longest Watch may ask for, and then as no wait at all.
+pub(crate) fn later(now: Instant, wait: Duration) -> Instant {
+    now.checked_add(wait)
+        .or_else(|| now.checked_add(watch::MAX_SERVER_WAIT))
+        .unwrap_or(now)
 }
 
 fn at_ms(ms: u64) -> SystemTime {
@@ -340,16 +348,87 @@ pub fn sample(settings: &Settings, now: SystemTime) -> (Heartbeat, Vec<(String, 
     (beat, problems)
 }
 
+/// Where a spool folder's records come from, and so whom they may speak for.
+#[derive(Debug, Clone, Copy)]
+enum Origin<'a> {
+    /// The shared folder: the host's hooks, the drivers' looks, and
+    /// containers started before their own folder existed.
+    Shared,
+    /// The daemon's own folder.
+    Daemon,
+    /// A container environment's own folder.
+    Own(&'a Environment),
+}
+
+impl<'a> Origin<'a> {
+    fn own(self) -> Option<&'a Environment> {
+        match self {
+            Origin::Own(environment) => Some(environment),
+            Origin::Shared | Origin::Daemon => None,
+        }
+    }
+}
+
+/// The account the box last reported to: `account.json` in the state folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Account {
+    api_url: String,
+    #[serde(default)]
+    machine_id: Option<String>,
+    /// A one-way digest of the token, to tell one token from another when
+    /// the login names no machine. Not the token, and nothing it could be
+    /// recovered from.
+    #[serde(default)]
+    token: Option<String>,
+}
+
+impl Account {
+    /// Whether events recorded while reporting as `self` may go to `now`:
+    /// the same API, and the same machine, or, where the login names none,
+    /// the same token.
+    fn same_as(&self, now: &Account) -> bool {
+        self.api_url == now.api_url
+            && match (&self.machine_id, &now.machine_id) {
+                (Some(before), Some(after)) => before == after,
+                (None, None) => self.token.is_some() && self.token == now.token,
+                _ => false,
+            }
+    }
+}
+
+/// The digest of a token kept in `account.json`: SHA-256 of the token
+/// behind a label of this file's own, so that it matches no digest of the
+/// token kept anywhere else.
+fn token_digest(token: &Token) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(b"nucleated account.json token\0");
+    context.update(token.expose().as_bytes());
+    context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn account_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("account.json")
+}
+
 pub struct Daemon {
     settings: Settings,
     settings_stamp: Option<SystemTime>,
     timings: Timings,
     spool: Spool,
+    /// The daemon's own spool folder, for what it writes itself.
+    own_spool: Spool,
     sessions: Store,
 
     token: Option<Token>,
     token_word: &'static str,
-    token_stamp: Option<SystemTime>,
+    /// The token file and `login.json` as last seen: either changing is a
+    /// new login.
+    token_stamp: (Option<SystemTime>, Option<SystemTime>),
     token_checked: bool,
     api_url: Option<String>,
     client: Option<Client>,
@@ -400,13 +479,18 @@ pub struct Daemon {
     /// The sessions whose agent process the last look did not find, with
     /// the process it looked for and when it first missed it.
     unseen: BTreeMap<(String, String), (Identity, SystemTime)>,
+    /// The spool folders, and the environments, a record was removed for
+    /// because the folder does not speak for it. Each is logged once.
+    refusals: BTreeSet<(String, Option<String>)>,
 }
 
 impl Daemon {
     pub fn new(settings: Settings, timings: Timings) -> Daemon {
+        watch::use_configured_proxy(settings.proxy.as_deref());
         Daemon {
             settings_stamp: modified(&settings.path),
             spool: Spool::shared(&settings.spool_dir, &settings.state_dir),
+            own_spool: Spool::of_daemon(&settings.state_dir),
             sessions: Store::new(&settings.state_dir),
             pause_stamp: modified(&pause::file(&settings.state_dir)),
             notifier: Notifier::new(&settings.state_dir),
@@ -414,6 +498,7 @@ impl Daemon {
             proc_root: process::proc_root(),
             last_process_check: None,
             unseen: BTreeMap::new(),
+            refusals: BTreeSet::new(),
             heartbeat: HeartbeatState {
                 interval_s: settings.heartbeat_interval.as_secs(),
                 ..HeartbeatState::default()
@@ -423,7 +508,7 @@ impl Daemon {
             timings,
             token: None,
             token_word: "missing",
-            token_stamp: None,
+            token_stamp: (None, None),
             token_checked: false,
             api_url: None,
             client: None,
@@ -467,7 +552,9 @@ impl Daemon {
         match settings::load_from(&self.settings.path) {
             Ok(settings) => {
                 log("config changed; reloaded");
+                watch::use_configured_proxy(settings.proxy.as_deref());
                 self.spool = Spool::shared(&settings.spool_dir, &settings.state_dir);
+                self.own_spool = Spool::of_daemon(&settings.state_dir);
                 self.sessions = Store::new(&settings.state_dir);
                 if settings.state_dir != self.settings.state_dir {
                     self.pause_stamp = modified(&pause::file(&settings.state_dir));
@@ -483,7 +570,10 @@ impl Daemon {
 
     /// Pick up a new, removed or changed token: logging in needs no restart.
     fn reload_token(&mut self) {
-        let stamp = modified(&self.settings.token_file);
+        let stamp = (
+            modified(&self.settings.token_file),
+            modified(&credentials::login_file(&self.settings.token_file)),
+        );
         if self.token_checked && stamp == self.token_stamp {
             return;
         }
@@ -492,24 +582,30 @@ impl Daemon {
         let (token, word, login) = match credentials::read(&self.settings.token_file) {
             Ok(Stored::Present(credential)) => (Some(credential.token), "ok", credential.login),
             Ok(Stored::Missing) => (None, "missing", None),
-            Ok(Stored::Insecure { mode }) => {
+            Ok(Stored::Insecure { file, mode }) => {
                 log(&format!(
-                    "{} is readable by others (mode {mode:o}); not using it",
-                    self.settings.token_file.display()
+                    "{} is not this user's alone (mode {mode:o}); not using the token",
+                    file.display()
                 ));
                 (None, "insecure", None)
             }
             Err(_) => (None, "unreadable", None),
         };
         self.machine_name = login.as_ref().and_then(|login| login.machine_name.clone());
+        let machine_id = login.as_ref().and_then(|login| login.machine_id.clone());
         let api_url = token.as_ref().map(|_| {
             login
                 .map(|login| login.api_url)
                 .unwrap_or_else(|| self.settings.login_api_url(None))
         });
-        self.client = api_url
-            .as_deref()
-            .and_then(|url| Client::new(url, self.timings.http_timeout).ok());
+        self.client = api_url.as_deref().and_then(|url| {
+            Client::via(
+                url,
+                self.timings.http_timeout,
+                self.settings.proxy.as_deref(),
+            )
+            .ok()
+        });
         if token.is_some() && self.client.is_none() {
             log("the stored API address is not usable; not sending");
         }
@@ -519,7 +615,11 @@ impl Daemon {
                 None => "not signed in; sending nothing",
             });
         }
-        self.token = token.filter(|_| self.client.is_some());
+        let token = token.filter(|_| self.client.is_some());
+        if let (Some(token), Some(url)) = (&token, &api_url) {
+            self.forget_another_accounts_events(url, machine_id.as_deref(), token);
+        }
+        self.token = token;
         self.token_word = word;
         self.api_url = api_url;
         self.token_rejected = false;
@@ -601,7 +701,7 @@ impl Daemon {
                 // Watch said it takes these and then refused them. Say at
                 // once what every Watch takes, and leave the rest for later.
                 log("Watch refused a heartbeat with a newer field in it; sending without them");
-                self.ahead_held_until = Some(now + self.timings.ahead_hold);
+                self.ahead_held_until = Some(later(now, self.timings.ahead_hold));
                 body = known.only(&Taken::default());
                 answer = client.heartbeat(token, &body);
             }
@@ -616,7 +716,7 @@ impl Daemon {
                     if self.heartbeat.last_error.is_some() || self.heartbeat.last_ok_at.is_none() {
                         log("heartbeat accepted");
                     }
-                    self.server_interval = ack.heartbeat_interval_s.map(Duration::from_secs);
+                    self.server_interval = ack.heartbeat_interval_s.map(watch::server_wait);
                     // The results Watch has now heard are forgotten, and the
                     // actions it asks for are written down for the thread
                     // that runs them. Nothing runs here.
@@ -667,9 +767,9 @@ impl Daemon {
                         Duration::from_secs(5).saturating_mul(1 << self.heartbeat_failures.min(10));
                     self.heartbeat_failures += 1;
                     wait = match failure {
-                        ApiError::RateLimited { retry_after } => {
-                            retry_after.unwrap_or(wait).max(Duration::from_secs(5))
-                        }
+                        ApiError::RateLimited { retry_after } => retry_after
+                            .unwrap_or(wait)
+                            .clamp(Duration::from_secs(5), watch::MAX_SERVER_WAIT),
                         ApiError::Unauthorized => wait,
                         _ => wait.min(sooner),
                     };
@@ -677,7 +777,7 @@ impl Daemon {
             }
         }
         self.heartbeat.interval_s = self.interval().as_secs();
-        self.next_heartbeat = Some(now + wait);
+        self.next_heartbeat = Some(later(now, wait));
     }
 
     /// The most entries of one spool folder looked at in a pass: more than a
@@ -689,18 +789,71 @@ impl Daemon {
             .saturating_add(1_024)
     }
 
-    /// Every spool folder there is to read: the shared one, which says
-    /// nothing of where a record came from, and each configured
-    /// environment's own, with that environment.
-    fn spools(&self) -> Vec<(Option<&Environment>, Spool)> {
+    /// Every spool folder there is to read: the shared one, the daemon's
+    /// own, and each configured environment's own, with where each one's
+    /// records come from.
+    fn spools(&self) -> Vec<(Origin<'_>, Spool)> {
         let limit = self.spool_limit();
         let own = self.settings.environments.iter().filter_map(|environment| {
             Spool::of_environment(&self.settings.state_dir, &environment.name)
-                .map(|spool| (Some(environment), spool.capped(limit)))
+                .map(|spool| (Origin::Own(environment), spool.capped(limit)))
         });
-        std::iter::once((None, self.spool.clone().capped(limit)))
-            .chain(own)
-            .collect()
+        [
+            (Origin::Shared, self.spool.clone().capped(limit)),
+            (Origin::Daemon, self.own_spool.clone().capped(limit)),
+        ]
+        .into_iter()
+        .chain(own)
+        .collect()
+    }
+
+    /// Whether `record` from `origin` may speak for the environment it
+    /// names. An environment's own folder speaks for that environment, and
+    /// the daemon's for any environment of this box. The shared one speaks
+    /// for the host's environments, for the drivers', whose looks the daemon
+    /// writes there, and for what a session left behind, which only the
+    /// daemon's reporter says; for a container's hooks only until the
+    /// container has written its own folder: from then on it is started
+    /// with that folder in place of the shared one, and cannot write the
+    /// shared one at all.
+    fn speaks_for(&self, origin: Origin<'_>, record: &Record) -> bool {
+        let env_id = record.event.env_id.as_str();
+        match origin {
+            Origin::Own(environment) => environment.name == env_id,
+            Origin::Daemon => self.settings.environment(env_id).is_some(),
+            Origin::Shared => self
+                .settings
+                .environment(env_id)
+                .is_some_and(|environment| {
+                    environment.container().is_none()
+                        || environment.driver.is_some()
+                        || record.event.kind == EventType::Outcome
+                        || !spool::has_spoken(&self.settings.state_dir, &environment.name)
+                }),
+        }
+    }
+
+    /// What to say, once for each folder and environment, of a record
+    /// removed because its folder does not speak for the environment it
+    /// names.
+    fn refusal(&self, origin: Origin<'_>, record: &Record) -> ((String, Option<String>), String) {
+        let folder = match origin {
+            Origin::Shared => self.settings.spool_dir.display().to_string(),
+            Origin::Daemon => "the daemon's own spool".to_string(),
+            Origin::Own(environment) => format!("environment {}'s own spool", environment.name),
+        };
+        // Only a configured environment is named: what a record says is not.
+        let named = self
+            .settings
+            .environment(&record.event.env_id)
+            .map(|environment| environment.name.clone());
+        let line = match &named {
+            Some(name) => {
+                format!("{folder}: removed events for environment {name}: not its folder")
+            }
+            None => format!("{folder}: removed events for an environment not configured here"),
+        };
+        ((folder, named), line)
     }
 
     /// Apply spool files not seen before to the local session state, and keep
@@ -715,6 +868,7 @@ impl Daemon {
     /// whose claim it counted, while that claim stands.
     fn take_in(&mut self, now: Instant) {
         let hosted = self.hosted();
+        let now_ms = unix_ms(SystemTime::now());
         let spools = self.spools();
         let mut waiting: Vec<(String, usize)> = Vec::new();
         for (at, (_, spool)) in spools.iter().enumerate() {
@@ -726,6 +880,7 @@ impl Daemon {
         // How many files that are not records each folder has had set aside
         // this pass.
         let mut set_aside = vec![0usize; spools.len()];
+        let mut refusals = Vec::new();
         for (id, at) in waiting {
             let (from, spool) = &spools[at];
             // The same event in a second folder is not a second event. An
@@ -757,9 +912,19 @@ impl Daemon {
                     continue;
                 }
             };
-            if from.is_some_and(|from| from.name != record.event.env_id) {
+            // A record for an environment its folder does not speak for, or
+            // of a time no hook wrote one at, is no event.
+            if !self.speaks_for(*from, &record) {
+                refusals.push(self.refusal(*from, &record));
                 spool.remove(&id);
                 continue;
+            }
+            if !spool::timely(&record, now_ms, self.settings.spool_max_age) {
+                spool.remove(&id);
+                continue;
+            }
+            if let Origin::Own(environment) = from {
+                spool::note_spoken(&self.settings.state_dir, &environment.name);
             }
             record.event.driver_env = None;
             record.event.driver_session = None;
@@ -767,8 +932,13 @@ impl Daemon {
                 .event
                 .claim
                 .take()
-                .filter(|claim| driver::claim_counts(&self.settings, *from, claim));
+                .filter(|claim| driver::claim_counts(&self.settings, from.own(), claim));
             taken.push((id, spool.clone(), record, claim));
+        }
+        for (key, line) in refusals {
+            if self.refusals.insert(key) {
+                log(&line);
+            }
         }
         for (id, spool, mut record, claim) in taken {
             let previous = self
@@ -842,8 +1012,9 @@ impl Daemon {
     /// in a row, `process_check` apart, have not. A process never found is
     /// never found gone. The end is written to the spool as a hook writes
     /// one, so it is applied and sent like any other. A session whose hooks
-    /// recorded no process is left alone. Returns true when an end was
-    /// written.
+    /// recorded no process is left alone. The end goes in the daemon's own
+    /// spool folder, which speaks for every environment. Returns true when
+    /// an end was written.
     fn end_vanished(&mut self, now: Instant) -> bool {
         let Some(proc_root) = self.proc_root.clone() else {
             return false;
@@ -903,7 +1074,7 @@ impl Daemon {
         // own, or a resumed agent's start. What it wrote is applied first,
         // and a session it moved is not ended.
         self.take_in(now);
-        let spool = self.spool.clone();
+        let spool = self.own_spool.clone();
         let mut wrote = false;
         for (session, process, since) in gone {
             let Some(current) = self.sessions.load(&session.env, &session.session_id) else {
@@ -964,7 +1135,9 @@ impl Daemon {
     }
 
     /// Keep the spool within its limits: nothing older than `max_age`, and no
-    /// more than `max_events`, dropping routine events before "needs input".
+    /// more than `max_events` for any one environment, dropping its routine
+    /// events before its "needs input". One environment's flood drops only
+    /// its own events.
     fn enforce_limits(&mut self) {
         let now_ms = unix_ms(SystemTime::now());
         let max_age_ms = self.settings.spool_max_age.as_millis() as u64;
@@ -977,30 +1150,81 @@ impl Daemon {
         for id in &expired {
             self.drop_event(id);
         }
-        let over = self
-            .pending
-            .len()
-            .saturating_sub(self.settings.spool_max_events);
-        if over > 0 {
-            let routine = self
-                .pending
+        let max = self.settings.spool_max_events;
+        let mut by_environment: BTreeMap<&str, Vec<(&String, &Pending)>> = BTreeMap::new();
+        for (id, pending) in &self.pending {
+            by_environment
+                .entry(pending.envelope.env_id.as_str())
+                .or_default()
+                .push((id, pending));
+        }
+        let mut doomed: Vec<String> = Vec::new();
+        for (environment, events) in by_environment {
+            let over = events.len().saturating_sub(max);
+            if over == 0 {
+                continue;
+            }
+            let routine = events
                 .iter()
                 .filter(|(_, p)| !p.envelope.kind.needs_input());
-            let urgent = self
-                .pending
-                .iter()
-                .filter(|(_, p)| p.envelope.kind.needs_input());
-            let doomed: Vec<String> = routine
+            let urgent = events.iter().filter(|(_, p)| p.envelope.kind.needs_input());
+            let dropped: Vec<String> = routine
                 .chain(urgent)
                 .take(over)
-                .map(|(id, _)| id.clone())
+                .map(|(id, _)| (*id).clone())
                 .collect();
             log(&format!(
-                "spool over its limit; dropping the {} oldest events",
-                doomed.len()
+                "environment {environment}: spool over its limit; dropping its {} oldest events",
+                dropped.len()
             ));
-            for id in &doomed {
-                self.drop_event(id);
+            doomed.extend(dropped);
+        }
+        for id in &doomed {
+            self.drop_event(id);
+        }
+    }
+
+    /// Events recorded while the box reported to one account are never sent
+    /// to another. The account the box reports to is kept in the state
+    /// folder: the API, the machine Watch issued the token for, and a digest
+    /// of the token. A login to another API or machine, or a new token that
+    /// names no machine, drops every event still waiting, in memory and in
+    /// every spool folder, whether the daemon was running at the time or
+    /// not. A new token for the same machine keeps them.
+    fn forget_another_accounts_events(
+        &mut self,
+        api_url: &str,
+        machine_id: Option<&str>,
+        token: &Token,
+    ) {
+        let account = Account {
+            api_url: api_url.to_string(),
+            machine_id: machine_id.map(str::to_string),
+            token: Some(token_digest(token)),
+        };
+        let file = account_file(&self.settings.state_dir);
+        let before: Option<Account> = paths::read_plain(&file, 4096)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        let another = before
+            .as_ref()
+            .is_some_and(|before| !before.same_as(&account));
+        if another {
+            let mut dropped = 0usize;
+            for (id, pending) in std::mem::take(&mut self.pending) {
+                pending.spool.remove(&id);
+                dropped += 1;
+            }
+            for (_, spool) in self.spools() {
+                dropped += spool.clear();
+            }
+            log(&format!(
+                "signed in for another account; {dropped} events recorded before are not sent"
+            ));
+        }
+        if before.as_ref() != Some(&account) {
+            if let Ok(text) = serde_json::to_string(&account) {
+                let _ = paths::write_private(&file, text.as_bytes());
             }
         }
     }
@@ -1049,8 +1273,12 @@ impl Daemon {
             .and(self.machine_name.clone())
             .or_else(|| target.and_then(|_| settings::machine_name(&self.settings)))
             .unwrap_or_else(|| "This box".to_string());
+        let outbound = Outbound {
+            proxy: self.settings.proxy.clone(),
+            avoid: self.settings.credential_files(),
+        };
         self.notifier.tick(
-            target,
+            target.map(|target| (target, &outbound)),
             &machine,
             &waiting,
             &self.timings,
@@ -1082,6 +1310,9 @@ impl Daemon {
             Ok(ack) => {
                 let refused: BTreeSet<&str> =
                     ack.rejected.iter().map(|r| r.event_id.as_str()).collect();
+                // Counted here, from what was sent: the answer's own list
+                // may name an event twice, or one that was never in it.
+                let mut delivered = 0u64;
                 for id in ids {
                     let Some(pending) = self.pending.remove(id) else {
                         continue;
@@ -1090,12 +1321,13 @@ impl Daemon {
                         pending.set_aside(id);
                     } else {
                         pending.spool.remove(id);
+                        delivered += 1;
                     }
                 }
                 if self.events.last_error.is_some() {
                     log("events are being accepted again");
                 }
-                self.events.sent += (ids.len() - refused.len()) as u64;
+                self.events.sent = self.events.sent.saturating_add(delivered);
                 self.events.last_sent_at = Some(rfc3339(SystemTime::now()));
                 self.events.last_error = None;
                 self.backoff = self.timings.backoff_min;
@@ -1123,10 +1355,12 @@ impl Daemon {
                 match failure {
                     ApiError::Unauthorized => self.token_rejected = true,
                     ApiError::RateLimited { retry_after } => {
-                        let wait = retry_after.unwrap_or_else(|| self.next_backoff());
-                        self.retry_at = Some(now + wait);
+                        let wait = retry_after
+                            .map(|wait| wait.min(watch::MAX_SERVER_WAIT))
+                            .unwrap_or_else(|| self.next_backoff());
+                        self.retry_at = Some(later(now, wait));
                     }
-                    _ => self.retry_at = Some(now + self.next_backoff()),
+                    _ => self.retry_at = Some(later(now, self.next_backoff())),
                 }
                 Err(())
             }
@@ -1332,6 +1566,9 @@ fn move_to_owner_folders(settings: &Settings) {
 
 /// `nucleated run`. Returns when `stop` is set.
 pub fn run(stop: Arc<AtomicBool>) -> Result<()> {
+    // The daemon hands its tokens to what its config names: it reads no
+    // config that someone else could have written, now or when it changes.
+    settings::require_private_config();
     let settings = settings::load()?;
     paths::create_private_dir(&settings.state_dir)?;
     log(&format!(

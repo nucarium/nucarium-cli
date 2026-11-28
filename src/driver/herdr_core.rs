@@ -211,7 +211,7 @@ struct Reply {
 /// `hidden_finished` are not read.
 #[derive(Deserialize)]
 struct Listing {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "allowlist::list")]
     terminals: Option<Vec<Nested<Terminal>>>,
 }
 

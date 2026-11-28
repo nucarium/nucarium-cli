@@ -33,6 +33,40 @@ pub const MAX_PAYLOAD: u64 = 32 * 1024 * 1024;
 /// No id, kind or state word is longer than this; a longer string is not one
 /// of them.
 pub const MAX_FIELD: usize = 4096;
+/// The most rows kept from one answer, in all its lists together. An empty
+/// row is two bytes of answer and a whole struct once read, so an answer cut
+/// off at [`MAX_PAYLOAD`] could otherwise become gigabytes. Rows past this
+/// are read past and never kept.
+pub const MAX_ROWS: usize = 16_384;
+
+thread_local! {
+    /// How many more rows the answer being read on this thread may keep.
+    /// No limit outside [`read`] and [`read_line`].
+    static ROWS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Run `read` with [`MAX_ROWS`] rows to keep, and put back what was there.
+fn with_rows<T>(read: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ROWS_LEFT.with(|left| left.set(self.0));
+        }
+    }
+    let _restore = Restore(ROWS_LEFT.with(|left| left.replace(MAX_ROWS)));
+    read()
+}
+
+/// Take one row from the answer's allowance, or say there is none left.
+fn take_row() -> bool {
+    ROWS_LEFT.with(|left| match left.get() {
+        0 => false,
+        n => {
+            left.set(n - 1);
+            true
+        }
+    })
+}
 
 /// What a field may be read as.
 trait Wanted: Sized {
@@ -494,10 +528,19 @@ pub fn rows<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut list = Rows::default();
-            while let Some(row) = seq.next_element::<Nested<T>>()? {
-                match row {
-                    Nested::Is(row) => list.rows.push(row),
-                    Nested::Absent | Nested::Odd => list.skipped += 1,
+            loop {
+                // Past the answer's allowance a row is read past, and the
+                // list is not a whole one.
+                if !take_row() {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {
+                        list.skipped += 1;
+                    }
+                    break;
+                }
+                match seq.next_element::<Nested<T>>()? {
+                    None => break,
+                    Some(Nested::Is(row)) => list.rows.push(row),
+                    Some(Nested::Absent | Nested::Odd) => list.skipped += 1,
                 }
             }
             Ok(Some(list))
@@ -544,6 +587,56 @@ pub fn rows<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer.deserialize_any(List(PhantomData))
 }
 
+/// A named list read as `Vec<T>`, each entry as `T` would be, for an
+/// adapter whose third party's answer is all or nothing. A list holding more
+/// rows than the answer may keep is an error and costs the answer, as is
+/// anything in its place that is not a list; null or no key at all is
+/// nothing. For an `Option<Vec<T>>`, with
+/// `#[serde(default, deserialize_with = "list")]`.
+pub fn list<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    struct Capped<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Capped<T> {
+        type Value = Option<Vec<T>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut kept = Vec::new();
+            loop {
+                if !take_row() {
+                    return match seq.next_element::<IgnoredAny>()? {
+                        None => Ok(Some(kept)),
+                        Some(_) => Err(de::Error::custom("more rows than an answer may hold")),
+                    };
+                }
+                match seq.next_element::<T>()? {
+                    Some(row) => kept.push(row),
+                    None => return Ok(Some(kept)),
+                }
+            }
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(Capped(PhantomData))
+}
+
 // ---- reading an answer ------------------------------------------------------
 
 /// Read one JSON answer from a stream into an allowlist struct, or nothing
@@ -553,7 +646,7 @@ pub fn rows<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 /// `T` decides what shape is taken. An adapter reading a struct of its own
 /// uses [`read_object`], so that an array is never read as one.
 pub fn read<T: DeserializeOwned>(payload: &mut dyn Read) -> Option<T> {
-    serde_json::from_reader(payload.take(MAX_PAYLOAD)).ok()
+    with_rows(|| serde_json::from_reader(payload.take(MAX_PAYLOAD)).ok())
 }
 
 /// As [`read`], for an answer that is a JSON object: a hook's payload, a
@@ -572,7 +665,8 @@ pub fn read_line<T: DeserializeOwned>(stream: &mut dyn Read, limit: u64) -> Opti
         stream: stream.take(limit.min(MAX_PAYLOAD)),
         ended: false,
     };
-    let answer = T::deserialize(&mut serde_json::Deserializer::from_reader(&mut line)).ok();
+    let answer =
+        with_rows(|| T::deserialize(&mut serde_json::Deserializer::from_reader(&mut line)).ok());
     // Whatever follows the answer on its line is read past, unkept, so the
     // next line starts where a line starts.
     let _ = std::io::copy(&mut line, &mut std::io::sink());
@@ -852,5 +946,55 @@ mod tests {
         with_names(true, || {
             assert_eq!(std::thread::spawn(named).join().unwrap().title, None);
         });
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Lists {
+        #[serde(default, deserialize_with = "rows")]
+        rows: Option<Rows<Row>>,
+        #[serde(default, deserialize_with = "list")]
+        first: Option<Vec<Keyed<Row>>>,
+        #[serde(default, deserialize_with = "list")]
+        second: Option<Vec<Keyed<Row>>>,
+    }
+
+    fn lists(text: &str) -> Lists {
+        read_object(&mut text.as_bytes()).expect("an answer")
+    }
+
+    fn empties(count: usize) -> String {
+        format!("[{}]", vec!["{}"; count].join(","))
+    }
+
+    #[test]
+    fn an_answer_of_empty_rows_keeps_no_more_than_its_allowance_in_all_its_lists() {
+        let whole = lists(&format!("{{\"rows\":{}}}", empties(MAX_ROWS)));
+        let rows = whole.rows.unwrap();
+        assert_eq!((rows.rows.len(), rows.skipped), (MAX_ROWS, 0));
+
+        let over = lists(&format!("{{\"rows\":{}}}", empties(MAX_ROWS + 3)));
+        let rows = over.rows.unwrap();
+        assert_eq!((rows.rows.len(), rows.skipped), (MAX_ROWS, 3));
+
+        // Two lists share one allowance, and an answer past it is none.
+        let half = MAX_ROWS / 2 + 1;
+        let shared = format!(
+            "{{\"first\":{},\"second\":{}}}",
+            empties(half),
+            empties(half)
+        );
+        assert!(read_object::<Lists>(&mut shared.as_bytes()).is_none());
+        // A list that uses the allowance up exactly is whole.
+        let exact = lists(&format!("{{\"first\":{}}}", empties(MAX_ROWS)));
+        assert_eq!(exact.first.map(|rows| rows.len()), Some(MAX_ROWS));
+        // Each answer has its own.
+        let again = lists(&format!("{{\"first\":{}}}", empties(half)));
+        assert_eq!(again.first.map(|rows| rows.len()), Some(half));
+        // A list that is not one costs the answer, as a plain list does.
+        assert!(read_object::<Lists>(&mut "{\"first\":\"x\"}".as_bytes()).is_none());
+        assert!(lists("{\"first\":null}").first.is_none());
+        assert!(lists("{\"second\":[]}")
+            .second
+            .is_some_and(|rows| rows.is_empty()));
     }
 }

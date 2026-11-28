@@ -358,8 +358,17 @@ Where the credential lives:
 
 `XDG_CONFIG_HOME` moves both. `token_file` in the `[watch]` table moves the
 token, and `login.json` goes beside it. Neither `nucleate` nor `nucleated` uses
-a token file that its group or anyone else can read: they say so and behave as
-if the box were not signed in.
+a token while either file is a link, another user's, or one its group or
+anyone else can read or write: they say so and behave as if the box were not
+signed in. Signing in again for another account drops every event still
+waiting to be sent: what was recorded for one account never reaches another.
+
+`nucleated` reads its config file only while it is this user's or root's and
+no one else can write it; its group may only when that group is the user's
+own, with no one else in it. Until then it keeps the config it had, or does
+not start. `nucleated init` writes it mode 600. No request `nucleated` makes
+to Watch, GitHub or `[notify]` goes through a proxy unless the config's
+`proxy` names one: `HTTPS_PROXY` and its kin are not read for them.
 
 ## nucleated
 
@@ -439,6 +448,9 @@ worktree_actions = false
 # unless set: no name is read, kept or sent.
 session_names = false
 
+# The proxy every request leaving the box goes through. Left out, none.
+# proxy = "http://proxy.internal:3128"
+
 [watch]
 # Only for a Watch API on this machine, in development.
 # url = "http://localhost:8787"
@@ -446,7 +458,7 @@ session_names = false
 
 [heartbeat]
 # Watch names the interval its account expects; the daemon uses the longer of
-# that and this.
+# that and this, and never waits longer than an hour.
 interval = "60s"
 
 # One table per agent server on the box.
@@ -526,7 +538,8 @@ vetting = "enforce"
 # An address of your own, shaped as ntfy takes a post. https, or http on this
 # machine.
 # url = "https://ntfy.sh/your-private-topic"
-# A file holding a bearer token for that address, mode 600.
+# A file holding a bearer token for that address, mode 600, and none of the
+# box's own token files.
 # token_file = "/home/agent/.config/nucleated/notify-token"
 # How long Watch must have been unreachable before the box says so. At least "2m".
 # after = "10m"
@@ -569,6 +582,9 @@ and all mode 600:
 | `spool/<event_id>.json` | One event waiting to be sent. Written to a temporary name and renamed. Deleted once Watch has it. Host environments and the daemon write here. |
 | `spool/rejected/` | Events from `spool/` that Watch refused, set aside before they went to `spools/.rejected/`. Counted and kept for `max_age`, never retried; nothing new goes here. |
 | `spools/<environment>/<event_id>.json` | The same, from a container environment's hook: each container has its own folder, mounted where `spool/` would be. |
+| `spools/.daemon/<event_id>.json` | The same, written by the daemon itself: the end of a session whose agent process has gone. No container has it mounted. |
+| `spools/.spoken/<environment>` | An empty file: that container has written its own folder, and `spool/` no longer speaks for it. |
+| `account.json` | The API and the machine id the box last reported to, so that events recorded for one account are never sent to another. |
 | `spools/.rejected/` | Events from `spool/` and those folders that Watch refused or that are not records. Kept for `max_age`, never retried. No container has it mounted. |
 | `sessions/<environment>/<session_id>.json` | What the box knows about each session: status, since when, repos, branch, when an event for it was last sent, and the agent process its hooks last ran from. `nucleated status` reads these. |
 | `daemon.json` | The daemon's last heartbeat and what it has sent, and the names of the fields it knows and has not sent because Watch has not said it takes them. |
@@ -606,11 +622,24 @@ Type=simple
 ExecStart=%h/.local/bin/nucleated run
 Restart=always
 RestartSec=5
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=default.target
 ```
+
+The unit's `PATH` holds the system's own folders only. A `check` command or a
+`driver_cli` that runs a program from anywhere else names it by its full path.
+`podman`, and Orca's program when `driver_cli` is left out, are taken only from
+a folder on `PATH` that no one but root or this user can change.
+Leave out `ProtectSystem`, `ProtectHome` and `PrivateTmp`: in a user unit each
+turns on `PrivateUsers`, and `podman exec` then cannot reach the containers.
 
 ```bash
 nucleated unit > ~/.config/systemd/user/nucleated.service
@@ -1273,7 +1302,11 @@ in `spool/`. The daemon reads both, and reads each container's folder as
 something the container controls: regular files only, never through a link,
 none larger than 64 KiB, and a record only for that folder's environment. A
 container started before its own folder existed goes on writing `spool/`
-until it restarts. The daemon sends "needs input" events as
+until it restarts; once it has written its own folder, `spool/` no longer
+speaks for it. `spool/` speaks only for the environments in the config. A
+record is taken only with an id this program makes, from no more than five
+minutes ahead of the daemon's clock and no older than `max_age`. The daemon
+sends "needs input" events as
 soon as it sees them, and everything else every ten seconds or as soon as 50
 are waiting, at most 100 to a request. A failed send is retried after one
 second, doubling to a ceiling of five minutes, with jitter; after an outage the
@@ -1284,9 +1317,10 @@ An event Watch refuses (a 4xx other than 401, 408 and 429, or an entry in the
 response's `rejected` list) moves to `spools/.rejected/`, which no container
 has mounted, and is not retried. If
 Watch rejects the token (401), the daemon keeps the spool, stops sending, and
-`nucleated status` says to run `nucleate login`. Past `max_events` the oldest
-routine events are dropped first and an unsent "needs input" last; events older
-than `max_age` are dropped.
+`nucleated status` says to run `nucleate login`. `max_events` holds for each
+environment apart: past it, that environment's oldest routine events are
+dropped first and its unsent "needs input" last, and no other environment's
+are touched. Events older than `max_age` are dropped.
 
 With no target, events update the local state and their spool files are deleted
 once applied.
@@ -1402,7 +1436,7 @@ never to Nucarium. The machine token is Watch's and is sent to nothing else.
 
 A session that started waiting before the box had spoken is told of right
 after the first post. A session that is answered and waits again is told of
-again; the same wait never is. `notify.json` records what was posted, so
+again; the same wait never is. One outage tells of 20 waits at most. `notify.json` records what was posted, so
 restarting the daemon in the middle of an outage repeats nothing. A post that
 fails is tried again after a second, doubling to five minutes. If Watch comes
 back before the first post was ever delivered, neither it nor the "again" post

@@ -171,6 +171,16 @@ fn slow_down_lengthens_every_later_wait_by_five_seconds() {
 }
 
 #[test]
+fn a_code_life_or_interval_too_large_for_a_clock_is_held_to_one_it_can_count() {
+    let mock = api(u64::MAX, u64::MAX, vec![Reply::oauth("slow_down"), grant()]);
+    let clock = FakeClock::new();
+    let (result, shown) = flow(&mock.url, &clock);
+    assert!(matches!(result, Ok(Flow::Granted(_))), "{result:?}");
+    assert_eq!(clock.sleeps(), vec![60, 60]);
+    assert!(shown.contains("60 minutes"), "{shown}");
+}
+
+#[test]
 fn a_missing_interval_means_five_seconds() {
     let mock = Mock::start(|request: &Request| match request.path.as_str() {
         "/v1/oauth/device_authorization" => Reply::json(

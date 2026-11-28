@@ -149,9 +149,15 @@ fn hex(sha: &str) -> bool {
 
 /// One answer from the GitHub API, or nothing when there was none.
 fn get<T: serde::de::DeserializeOwned>(url: &str, token_file: Option<&Path>) -> Option<T> {
-    let mut request = ureq::get(url)
+    let mut config = ureq::get(url)
         .config()
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(15)));
+    // In the daemon, only a proxy its config names, never one from its
+    // environment.
+    if let Some(proxy) = crate::watch::process_proxy() {
+        config = config.proxy(proxy);
+    }
+    let mut request = config
         .build()
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")

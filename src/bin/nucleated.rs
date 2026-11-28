@@ -300,7 +300,10 @@ fn init(
         .parent()
         .ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    fs::write(&path, &text).with_context(|| format!("writing {}", path.display()))?;
+    // Only its owner may change it: the daemon reads no config that others
+    // can write, whatever the umask.
+    nucleate::paths::write_private(&path, text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
     settings::load_from(&path)?;
     Ok(serde_json::json!({ "config": path, "created": true }))
 }

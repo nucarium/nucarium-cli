@@ -839,8 +839,16 @@ fn a_hook_heard_from_the_shared_spool_or_another_container_does_not_hide_its_thr
     ));
     let worktree = rig.root.join(".worktrees/fix-login/web");
     let payload = json!({ "session_id": "claude-session-1", "cwd": worktree }).to_string();
-    // A hook in `client-a`'s container, and one writing the shared spool,
-    // each saying it runs in a thread of T3 Code's.
+    // One writing the shared spool, as `client-a`'s container did before it
+    // started with its own folder, and then a hook in that folder, each
+    // saying it runs in a thread of T3 Code's.
+    let shared = run(
+        rig.nucleated()
+            .args(["hook", "SessionStart", "--env", "client-a"])
+            .env("T3CODE_THREAD_ID", "thread-permission"),
+        &json!({ "session_id": "claude-session-2", "cwd": worktree }).to_string(),
+    );
+    assert_eq!(shared.status.code(), Some(0));
     let inside = run(
         rig.in_container(
             rig.nucleated()
@@ -850,13 +858,6 @@ fn a_hook_heard_from_the_shared_spool_or_another_container_does_not_hide_its_thr
         &payload,
     );
     assert_eq!(inside.status.code(), Some(0));
-    let shared = run(
-        rig.nucleated()
-            .args(["hook", "SessionStart", "--env", "client-a"])
-            .env("T3CODE_THREAD_ID", "thread-permission"),
-        &json!({ "session_id": "claude-session-2", "cwd": worktree }).to_string(),
-    );
-    assert_eq!(shared.status.code(), Some(0));
     gate::tick(&rig);
     // Both sessions are known; neither claim counted.
     let settings = rig.settings();

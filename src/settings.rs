@@ -11,6 +11,7 @@ use serde::Deserialize;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const DEFAULT_API_URL: &str = "https://api.nucarium.com";
@@ -192,6 +193,10 @@ pub struct Settings {
     /// and sent to Watch. Off unless the config turns it on: no name is then
     /// read, kept or sent.
     pub session_names: bool,
+    /// The proxy every request leaving the box goes through: Watch, the
+    /// notify address, the plan usage endpoint. None unless the config names
+    /// one; a proxy in the environment is never used.
+    pub proxy: Option<String>,
 }
 
 // Every table refuses a key it does not know. A key that is misspelled is
@@ -201,6 +206,7 @@ pub struct Settings {
 #[serde(deny_unknown_fields)]
 struct File {
     machine: Option<String>,
+    proxy: Option<String>,
     target: Option<String>,
     state_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
@@ -335,7 +341,10 @@ pub fn parse_duration(text: &str) -> Result<Duration> {
         "d" => 86_400,
         _ => bail!("{text:?} needs a unit: s, m, h or d"),
     };
-    Ok(Duration::from_secs(number * seconds))
+    number
+        .checked_mul(seconds)
+        .map(Duration::from_secs)
+        .ok_or_else(|| anyhow!("{text:?} is longer than this program can count"))
 }
 
 fn parse_schedule(key: &str, text: Option<&str>, default: Duration) -> Result<Option<Duration>> {
@@ -363,8 +372,158 @@ pub fn load() -> Result<Settings> {
     load_from(&config_path()?)
 }
 
+/// Set once by the daemon: from then on, in this process, a config file
+/// that someone else owns, or that its group or others can write, is not
+/// read. The daemon hands its tokens to what the config names, and takes a
+/// changed config without a restart.
+static PRIVATE_CONFIG: AtomicBool = AtomicBool::new(false);
+
+/// Read only a config file that this user or root owns and that no one else
+/// can write, from now on in this process.
+pub fn require_private_config() {
+    PRIVATE_CONFIG.store(true, Ordering::SeqCst);
+}
+
+/// Refuse a config file someone else could have written. Its group may
+/// write it only when that group is its owner's own, with no one else in it,
+/// as a user's files are made under a umask of 002 on many systems.
+fn check_private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    // SAFETY: `geteuid` cannot fail and touches no memory.
+    let me = unsafe { libc::geteuid() };
+    if meta.uid() != me && meta.uid() != 0 {
+        bail!("{} belongs to another user; it is not read", path.display());
+    }
+    if !only_its_owner_writes(&meta) {
+        let mode = meta.mode() & 0o777;
+        bail!(
+            "{} can be changed by others (mode {mode:o}); it is not read until it is 600 or 644",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether no one but the file's owner can write it: not others, and its
+/// group only when that group is the owner's own.
+pub(crate) fn only_its_owner_writes(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mode = meta.mode();
+    mode & 0o002 == 0 && (mode & 0o020 == 0 || owners_own_group(meta.uid(), meta.gid()))
+}
+
+/// Whether group `gid` is the own group of user `uid`: the user's primary
+/// group, named as the user is, with no other member named in it.
+fn owners_own_group(uid: libc::uid_t, gid: libc::gid_t) -> bool {
+    let (Some(user), Some(group)) = (user_entry(uid), group_entry(gid)) else {
+        return false;
+    };
+    own_group(&user, &group)
+}
+
+/// A user as the system's user database has it: name and primary group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserEntry {
+    name: Vec<u8>,
+    gid: libc::gid_t,
+}
+
+/// A group as the system's group database has it: id, name and members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupEntry {
+    gid: libc::gid_t,
+    name: Vec<u8>,
+    members: Vec<Vec<u8>>,
+}
+
+fn own_group(user: &UserEntry, group: &GroupEntry) -> bool {
+    user.gid == group.gid
+        && user.name == group.name
+        && group.members.iter().all(|member| *member == user.name)
+}
+
+/// How large a buffer a user or group entry is read into, at most.
+const MAX_ENTRY: usize = 1 << 20;
+
+fn user_entry(uid: libc::uid_t) -> Option<UserEntry> {
+    use std::ffi::CStr;
+    let mut size = 1024;
+    while size <= MAX_ENTRY {
+        let mut buffer = vec![0 as libc::c_char; size];
+        // SAFETY: an all-zero `passwd` is a valid value to be written over.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is to memory this frame owns, `buffer` is
+        // `size` long, and what `entry` points into lives in `buffer`.
+        let error =
+            unsafe { libc::getpwuid_r(uid, &mut entry, buffer.as_mut_ptr(), size, &mut found) };
+        if error == libc::ERANGE {
+            size *= 2;
+            continue;
+        }
+        if error != 0 || found.is_null() || entry.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: a found entry's name is a C string inside `buffer`.
+        let name = unsafe { CStr::from_ptr(entry.pw_name) }.to_bytes().to_vec();
+        return Some(UserEntry {
+            name,
+            gid: entry.pw_gid,
+        });
+    }
+    None
+}
+
+fn group_entry(gid: libc::gid_t) -> Option<GroupEntry> {
+    use std::ffi::CStr;
+    let mut size = 1024;
+    while size <= MAX_ENTRY {
+        let mut buffer = vec![0 as libc::c_char; size];
+        // SAFETY: an all-zero `group` is a valid value to be written over.
+        let mut entry: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: as in `user_entry`.
+        let error =
+            unsafe { libc::getgrgid_r(gid, &mut entry, buffer.as_mut_ptr(), size, &mut found) };
+        if error == libc::ERANGE {
+            size *= 2;
+            continue;
+        }
+        if error != 0 || found.is_null() || entry.gr_name.is_null() {
+            return None;
+        }
+        let mut members = Vec::new();
+        if !entry.gr_mem.is_null() {
+            let mut at = 0;
+            loop {
+                // SAFETY: `gr_mem` is a null-terminated array of C strings
+                // inside `buffer`, read no further than its null.
+                let member = unsafe { *entry.gr_mem.add(at) };
+                if member.is_null() {
+                    break;
+                }
+                // SAFETY: as above, a C string inside `buffer`.
+                members.push(unsafe { CStr::from_ptr(member) }.to_bytes().to_vec());
+                at += 1;
+            }
+        }
+        // SAFETY: a found entry's name is a C string inside `buffer`.
+        let name = unsafe { CStr::from_ptr(entry.gr_name) }.to_bytes().to_vec();
+        return Some(GroupEntry {
+            gid: entry.gr_gid,
+            name,
+            members,
+        });
+    }
+    None
+}
+
 pub fn load_from(path: &Path) -> Result<Settings> {
     let exists = path.is_file();
+    if exists && PRIVATE_CONFIG.load(Ordering::SeqCst) {
+        check_private(path)?;
+    }
     let file: File = if exists {
         let text =
             fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -722,6 +881,15 @@ fn from_file(path: &Path, exists: bool, file: File) -> Result<Settings> {
         Some("report") => git::Vetting::Report,
         Some(other) => bail!("git.vetting is {other:?}; it takes \"enforce\" or \"report\""),
     };
+    let proxy = file
+        .proxy
+        .map(|proxy| proxy.trim().to_string())
+        .filter(|proxy| !proxy.is_empty());
+    if let Some(proxy) = proxy.as_deref() {
+        if ureq::Proxy::new(proxy).is_err() {
+            bail!("proxy is not an address such as \"http://proxy.internal:3128\"");
+        }
+    }
     let notify = match file.notify.url.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(url) => {
@@ -736,7 +904,7 @@ fn from_file(path: &Path, exists: bool, file: File) -> Result<Settings> {
             })
         }
     };
-    Ok(Settings {
+    let settings = Settings {
         path: path.to_path_buf(),
         exists,
         machine: file
@@ -785,10 +953,87 @@ fn from_file(path: &Path, exists: bool, file: File) -> Result<Settings> {
         git_vetting,
         worktree_actions: file.worktree_actions.unwrap_or(false),
         session_names: file.session_names.unwrap_or(false),
-    })
+        proxy,
+    };
+    if let Some(file) = settings
+        .notify
+        .as_ref()
+        .and_then(|notify| notify.token_file.as_deref())
+    {
+        if let Some(credential) = settings
+            .credential_files()
+            .iter()
+            .find(|credential| same_file(file, credential))
+        {
+            bail!(
+                "notify.token_file is {}, which holds a credential of this box's own; give the \
+                 notify address a token file of its own",
+                credential.display()
+            );
+        }
+    }
+    Ok(settings)
+}
+
+/// Whether two paths name one file: the same path, the same file once links
+/// are followed, or one file under two names.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if a == b {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if a == b {
+            return true;
+        }
+    }
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
 }
 
 impl Settings {
+    /// Every file the daemon reads a secret from to use it itself: the Watch
+    /// token and its `login.json`, each driver's token, each environment's
+    /// GitHub token, whether this config or the workspace's names it, and
+    /// agent login. None of them is ever sent anywhere else.
+    pub fn credential_files(&self) -> Vec<PathBuf> {
+        let mut files = vec![
+            self.token_file.clone(),
+            crate::credentials::login_file(&self.token_file),
+        ];
+        if let Ok(dir) = paths::daemon_config_dir() {
+            files.push(dir.join("t3code.token"));
+        }
+        for environment in &self.environments {
+            files.extend(
+                environment
+                    .driver
+                    .as_ref()
+                    .and_then(|driver| driver.token_file.clone()),
+            );
+            files.extend(environment.github_token_file.clone());
+            // The one the reporter sends to GitHub, which may come from the
+            // workspace's own config.
+            files.extend(
+                crate::config::for_root(
+                    &environment.root,
+                    environment.github_token_file.clone(),
+                    None,
+                )
+                .github_token_file,
+            );
+            files.extend(
+                environment
+                    .config_dir
+                    .as_ref()
+                    .map(|dir| dir.join(".credentials.json")),
+            );
+        }
+        files
+    }
+
     /// The target in force: what the file says, else hosted once signed in.
     pub fn target(&self, signed_in: bool) -> Target {
         match self.target {
@@ -844,6 +1089,7 @@ mod tests {
         assert!(parse_duration("7").is_err());
         assert!(parse_duration("soon").is_err());
         assert!(parse_duration("7w").is_err());
+        assert!(parse_duration(&format!("{}d", u64::MAX / 2)).is_err());
     }
 
     #[test]
@@ -966,6 +1212,112 @@ mod tests {
         );
         // An address left empty is a notifier left off.
         assert_eq!(parse("[notify]\nurl = \"\"\n").unwrap().notify, None);
+    }
+
+    #[test]
+    fn the_notifier_is_never_handed_a_credential_of_the_boxs_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch = dir.path().join("token");
+        let github = dir.path().join("github.token");
+        let own = dir.path().join("ntfy.token");
+        for file in [&watch, &github, &own] {
+            paths::write_private(file, b"tk_abc123\n").unwrap();
+        }
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&watch, &linked).unwrap();
+        let hard = dir.path().join("hard");
+        fs::hard_link(&watch, &hard).unwrap();
+        let config = |notify_token: &Path| {
+            parse(&format!(
+                "[watch]\ntoken_file = \"{}\"\n\
+                 [[environment]]\nname = \"client-a\"\nroot = \"/x\"\ngithub_token_file = \"{}\"\n\
+                 [notify]\nurl = \"https://ntfy.sh/topic\"\ntoken_file = \"{}\"\n",
+                watch.display(),
+                github.display(),
+                notify_token.display()
+            ))
+        };
+        for credential in [
+            watch.clone(),
+            dir.path().join("login.json"),
+            github.clone(),
+            linked,
+            hard,
+        ] {
+            let refused = config(&credential).unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("notify.token_file"),
+                "{}: {refused:#}",
+                credential.display()
+            );
+        }
+        assert!(config(&own).is_ok());
+    }
+
+    #[test]
+    fn a_proxy_is_used_only_when_the_config_names_one() {
+        assert_eq!(parse("").unwrap().proxy, None);
+        assert_eq!(
+            parse("proxy = \"http://proxy.internal:3128\"\n")
+                .unwrap()
+                .proxy
+                .as_deref(),
+            Some("http://proxy.internal:3128")
+        );
+        assert!(parse("proxy = \"not a proxy at all\"\n").is_err());
+    }
+
+    #[test]
+    fn the_daemon_reads_no_config_that_someone_else_could_have_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "session_names = true\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check_private(&path).is_ok());
+        for loose in [0o646, 0o666, 0o602] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(loose)).unwrap();
+            assert!(check_private(&path).is_err(), "{loose:o}");
+        }
+        // Group-writable is read only when the group is the owner's own.
+        use std::os::unix::fs::MetadataExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(
+            check_private(&path).is_ok(),
+            owners_own_group(meta.uid(), meta.gid())
+        );
+    }
+
+    #[test]
+    fn a_group_is_the_owners_own_only_when_it_is_named_for_them_and_holds_no_one_else() {
+        let user = UserEntry {
+            name: b"agent".to_vec(),
+            gid: 1000,
+        };
+        let group = |gid, name: &[u8], members: &[&[u8]]| GroupEntry {
+            gid,
+            name: name.to_vec(),
+            members: members.iter().map(|member| member.to_vec()).collect(),
+        };
+        assert!(own_group(&user, &group(1000, b"agent", &[])));
+        assert!(own_group(&user, &group(1000, b"agent", &[b"agent"])));
+        // Another member, another name, or not the user's primary group.
+        assert!(!own_group(
+            &user,
+            &group(1000, b"agent", &[b"agent", b"other"])
+        ));
+        assert!(!own_group(&user, &group(1000, b"users", &[])));
+        assert!(!own_group(&user, &group(100, b"agent", &[])));
+        // This user and their primary group, as the system has them.
+        // SAFETY: `geteuid` cannot fail and touches no memory.
+        let me = user_entry(unsafe { libc::geteuid() }).expect("this user");
+        let primary = group_entry(me.gid).expect("this user's group");
+        assert_eq!(primary.gid, me.gid);
+        assert_eq!(
+            owners_own_group(unsafe { libc::geteuid() }, me.gid),
+            own_group(&me, &primary)
+        );
     }
 
     #[test]
