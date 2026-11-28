@@ -379,10 +379,11 @@ anyone else can read or write: they say so and behave as if the box were not
 signed in. Signing in again for another account drops every event still
 waiting to be sent: what was recorded for one account never reaches another.
 
-`nucleated` reads its config file only while it is this user's or root's and
-no one else can write it; its group may only when that group is the user's
-own, with no one else in it. Until then it keeps the config it had, or does
-not start. `nucleated init` writes it mode 600. No request `nucleated` makes
+`nucleated` reads its config file only while it and its folder are this
+user's or root's and neither its group nor anyone else can write them. Until
+then it keeps the config it had, or does not start, and says which to fix
+with `chmod go-w`. `nucleated init` writes the file mode 600, and makes its
+folder mode 700 when there is none. No request `nucleated` makes
 to Watch, GitHub or `[notify]`, and no fetch or push it has git make over
 https, goes through a proxy unless the config's `proxy` names one:
 `HTTPS_PROXY` and its kin are not read for them. `nucleate` uses the proxy

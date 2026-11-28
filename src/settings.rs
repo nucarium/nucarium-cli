@@ -380,15 +380,27 @@ pub fn load() -> Result<Settings> {
 static PRIVATE_CONFIG: AtomicBool = AtomicBool::new(false);
 
 /// Read only a config file that this user or root owns and that no one else
-/// can write, from now on in this process.
+/// can write, in a folder no one else can write, from now on in this
+/// process.
 pub fn require_private_config() {
     PRIVATE_CONFIG.store(true, Ordering::SeqCst);
 }
 
-/// Refuse a config file someone else could have written. Its group may
-/// write it only when that group is its owner's own, with no one else in it,
-/// as a user's files are made under a umask of 002 on many systems.
+/// Refuse a config file someone else could have written or replaced: one
+/// that another user owns, or that its group or others can write, or that
+/// is in such a folder.
 fn check_private(path: &Path) -> Result<()> {
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    check_owner_alone(path)?;
+    check_owner_alone(folder)
+}
+
+/// Refuse a file or folder that another user owns, or that its group or
+/// others can write, saying which and what to run.
+fn check_owner_alone(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
     // SAFETY: `geteuid` cannot fail and touches no memory.
@@ -397,127 +409,34 @@ fn check_private(path: &Path) -> Result<()> {
         bail!("{} belongs to another user; it is not read", path.display());
     }
     if !only_its_owner_writes(&meta) {
-        let mode = meta.mode() & 0o777;
+        let mode = meta.mode() & 0o7777;
         bail!(
-            "{} can be changed by others (mode {mode:o}); it is not read until it is 600 or 644",
-            path.display()
+            "{} can be changed by others (mode {mode:o}); it is not read until you run: chmod go-w {}",
+            path.display(),
+            shell_word(&path.to_string_lossy())
         );
     }
     Ok(())
 }
 
-/// Whether no one but the file's owner can write it: not others, and its
-/// group only when that group is the owner's own.
+/// `text` as one word for a shell: as it is when that is safe, else quoted.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@')
+        });
+    if plain {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// Whether no one but the file's owner can write it: neither its group nor
+/// others.
 pub(crate) fn only_its_owner_writes(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let mode = meta.mode();
-    mode & 0o002 == 0 && (mode & 0o020 == 0 || owners_own_group(meta.uid(), meta.gid()))
-}
-
-/// Whether group `gid` is the own group of user `uid`: the user's primary
-/// group, named as the user is, with no other member named in it.
-fn owners_own_group(uid: libc::uid_t, gid: libc::gid_t) -> bool {
-    let (Some(user), Some(group)) = (user_entry(uid), group_entry(gid)) else {
-        return false;
-    };
-    own_group(&user, &group)
-}
-
-/// A user as the system's user database has it: name and primary group.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UserEntry {
-    name: Vec<u8>,
-    gid: libc::gid_t,
-}
-
-/// A group as the system's group database has it: id, name and members.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GroupEntry {
-    gid: libc::gid_t,
-    name: Vec<u8>,
-    members: Vec<Vec<u8>>,
-}
-
-fn own_group(user: &UserEntry, group: &GroupEntry) -> bool {
-    user.gid == group.gid
-        && user.name == group.name
-        && group.members.iter().all(|member| *member == user.name)
-}
-
-/// How large a buffer a user or group entry is read into, at most.
-const MAX_ENTRY: usize = 1 << 20;
-
-fn user_entry(uid: libc::uid_t) -> Option<UserEntry> {
-    use std::ffi::CStr;
-    let mut size = 1024;
-    while size <= MAX_ENTRY {
-        let mut buffer = vec![0 as libc::c_char; size];
-        // SAFETY: an all-zero `passwd` is a valid value to be written over.
-        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut found: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: every pointer is to memory this frame owns, `buffer` is
-        // `size` long, and what `entry` points into lives in `buffer`.
-        let error =
-            unsafe { libc::getpwuid_r(uid, &mut entry, buffer.as_mut_ptr(), size, &mut found) };
-        if error == libc::ERANGE {
-            size *= 2;
-            continue;
-        }
-        if error != 0 || found.is_null() || entry.pw_name.is_null() {
-            return None;
-        }
-        // SAFETY: a found entry's name is a C string inside `buffer`.
-        let name = unsafe { CStr::from_ptr(entry.pw_name) }.to_bytes().to_vec();
-        return Some(UserEntry {
-            name,
-            gid: entry.pw_gid,
-        });
-    }
-    None
-}
-
-fn group_entry(gid: libc::gid_t) -> Option<GroupEntry> {
-    use std::ffi::CStr;
-    let mut size = 1024;
-    while size <= MAX_ENTRY {
-        let mut buffer = vec![0 as libc::c_char; size];
-        // SAFETY: an all-zero `group` is a valid value to be written over.
-        let mut entry: libc::group = unsafe { std::mem::zeroed() };
-        let mut found: *mut libc::group = std::ptr::null_mut();
-        // SAFETY: as in `user_entry`.
-        let error =
-            unsafe { libc::getgrgid_r(gid, &mut entry, buffer.as_mut_ptr(), size, &mut found) };
-        if error == libc::ERANGE {
-            size *= 2;
-            continue;
-        }
-        if error != 0 || found.is_null() || entry.gr_name.is_null() {
-            return None;
-        }
-        let mut members = Vec::new();
-        if !entry.gr_mem.is_null() {
-            let mut at = 0;
-            loop {
-                // SAFETY: `gr_mem` is a null-terminated array of C strings
-                // inside `buffer`, read no further than its null.
-                let member = unsafe { *entry.gr_mem.add(at) };
-                if member.is_null() {
-                    break;
-                }
-                // SAFETY: as above, a C string inside `buffer`.
-                members.push(unsafe { CStr::from_ptr(member) }.to_bytes().to_vec());
-                at += 1;
-            }
-        }
-        // SAFETY: a found entry's name is a C string inside `buffer`.
-        let name = unsafe { CStr::from_ptr(entry.gr_name) }.to_bytes().to_vec();
-        return Some(GroupEntry {
-            gid: entry.gr_gid,
-            name,
-            members,
-        });
-    }
-    None
+    meta.mode() & 0o022 == 0
 }
 
 pub fn load_from(path: &Path) -> Result<Settings> {
@@ -1272,53 +1191,49 @@ mod tests {
     fn the_daemon_reads_no_config_that_someone_else_could_have_written() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
+        let folder = dir.path().join("nucleated");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = folder.join("config.toml");
         fs::write(&path, "session_names = true\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(check_private(&path).is_ok());
-        for loose in [0o646, 0o666, 0o602] {
-            fs::set_permissions(&path, fs::Permissions::from_mode(loose)).unwrap();
-            assert!(check_private(&path).is_err(), "{loose:o}");
+        for private in [0o600, 0o644, 0o640] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(private)).unwrap();
+            assert!(check_private(&path).is_ok(), "{private:o}");
         }
-        // Group-writable is read only when the group is the owner's own.
-        use std::os::unix::fs::MetadataExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
-        let meta = fs::metadata(&path).unwrap();
-        assert_eq!(
-            check_private(&path).is_ok(),
-            owners_own_group(meta.uid(), meta.gid())
-        );
+        // Its group or others can write it, whoever is in the group.
+        for loose in [0o664, 0o620, 0o646, 0o666, 0o602] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(loose)).unwrap();
+            let said = check_private(&path).unwrap_err().to_string();
+            assert!(
+                said.contains(&format!("chmod go-w {}", path.display())),
+                "{loose:o}: {said}"
+            );
+        }
+        // Or the folder it is in.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for loose in [0o770, 0o775, 0o777, 0o1777] {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(loose)).unwrap();
+            let said = check_private(&path).unwrap_err().to_string();
+            assert!(
+                said.contains(&format!("chmod go-w {}", folder.display())),
+                "{loose:o}: {said}"
+            );
+        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_private(&path).is_ok());
     }
 
     #[test]
-    fn a_group_is_the_owners_own_only_when_it_is_named_for_them_and_holds_no_one_else() {
-        let user = UserEntry {
-            name: b"agent".to_vec(),
-            gid: 1000,
-        };
-        let group = |gid, name: &[u8], members: &[&[u8]]| GroupEntry {
-            gid,
-            name: name.to_vec(),
-            members: members.iter().map(|member| member.to_vec()).collect(),
-        };
-        assert!(own_group(&user, &group(1000, b"agent", &[])));
-        assert!(own_group(&user, &group(1000, b"agent", &[b"agent"])));
-        // Another member, another name, or not the user's primary group.
-        assert!(!own_group(
-            &user,
-            &group(1000, b"agent", &[b"agent", b"other"])
-        ));
-        assert!(!own_group(&user, &group(1000, b"users", &[])));
-        assert!(!own_group(&user, &group(100, b"agent", &[])));
-        // This user and their primary group, as the system has them.
-        // SAFETY: `geteuid` cannot fail and touches no memory.
-        let me = user_entry(unsafe { libc::geteuid() }).expect("this user");
-        let primary = group_entry(me.gid).expect("this user's group");
-        assert_eq!(primary.gid, me.gid);
+    fn the_command_to_run_names_the_file_as_one_word() {
         assert_eq!(
-            owners_own_group(unsafe { libc::geteuid() }, me.gid),
-            own_group(&me, &primary)
+            shell_word("/home/agent/.config/nucleated"),
+            "/home/agent/.config/nucleated"
         );
+        assert_eq!(
+            shell_word("/home/a b/config.toml"),
+            "'/home/a b/config.toml'"
+        );
+        assert_eq!(shell_word("/tmp/it's"), "'/tmp/it'\\''s'");
     }
 
     #[test]
