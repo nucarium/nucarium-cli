@@ -541,6 +541,31 @@ fn the_unit_runs_the_daemon_as_a_user_service_and_asks_for_no_privileges() {
     assert!(has("Restart=always"));
     assert!(has("RestartSec=5"));
     assert!(has("NoNewPrivileges=yes"));
+    for hardened in [
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "SystemCallArchitectures=native",
+    ] {
+        assert!(has(hardened), "the unit lacks {hardened}");
+    }
+    // What it runs by name comes from the system's own folders, never from
+    // one in the agent user's home.
+    let path = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("Environment=PATH="))
+        .expect("a PATH of its own");
+    assert!(path
+        .split(':')
+        .all(|dir| dir.starts_with("/usr/") || dir == "/sbin" || dir == "/bin"));
+    // In a user unit these turn on PrivateUsers, and podman exec then
+    // cannot reach the containers.
+    for breaks_podman in ["ProtectSystem", "PrivateTmp", "ProtectHome", "PrivateUsers"] {
+        assert!(
+            !unit.contains(breaks_podman),
+            "the unit has {breaks_podman}"
+        );
+    }
     // A user unit: started for the agent user, never as root or another user.
     assert!(has("WantedBy=default.target"));
     for forbidden in [
