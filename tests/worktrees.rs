@@ -760,16 +760,9 @@ mod clean_up {
         let rig = rig();
         let worktree = rig.session("fix-login");
         commit(&worktree, "a.txt");
-        let gone = rig.home.dir.join("no-such-remote");
-        git(
-            &rig.bare(),
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                &crate::common::remote_of(&gone),
-            ],
-        );
+        // The remote kept for the repo, not the one its config names, is
+        // where a backup goes: it is that one that goes away.
+        fs::rename(&rig.upstream, rig.upstream.with_extension("gone")).unwrap();
         let result = act(&rig, action("fix-login", "clean_up", true));
         assert_eq!(result["outcome"], "failed");
         assert_eq!(
