@@ -49,16 +49,62 @@ pub fn git_origin(api: &str) -> String {
 }
 
 /// Extract `(owner, repo)` from a GitHub remote URL, or `None` for any other remote.
+/// GitHub's is the address's host, `github.com`, and nothing else: not a
+/// part of its path, and not a part of another host's name.
 pub fn slug(url: &str) -> Option<(String, String)> {
-    let rest = url.split("github.com").nth(1)?;
-    let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('/'))?;
+    let rest = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+                return None;
+            }
+            // Up to the first `/`, with nothing in it that another reader
+            // of the address ends it at before the `@`: `?`, `#`, `\\`, or
+            // a `%xx` that git decodes to one of them or to `/`.
+            let (authority, path) = rest.split_once('/')?;
+            if authority.contains(['?', '#', '\\', '%']) {
+                return None;
+            }
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            let (host, port) = host.split_once(':').unwrap_or((host, ""));
+            if !host.eq_ignore_ascii_case("github.com") || !port.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            path
+        }
+        // `[user@]github.com:owner/repo`, as git reads an ssh address.
+        None => {
+            let (host, path) = url.split_once(':')?;
+            // With a `/` before the first `:`, git reads it as a path here.
+            if host.contains('/') {
+                return None;
+            }
+            let host = host.split_once('@').map_or(host, |(_, host)| host);
+            if !host.eq_ignore_ascii_case("github.com") {
+                return None;
+            }
+            path
+        }
+    };
     let rest = rest.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
     let (owner, repo) = rest.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+    if !github_name(owner) || !github_name(repo) {
         return None;
     }
     Some((owner.to_string(), repo.to_string()))
+}
+
+/// An owner's or a repo's name as GitHub gives them: letters, digits, `.`,
+/// `_` and `-`, and neither `.` nor `..`. It goes into the API's address as
+/// it is.
+fn github_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// A remote address for the GitHub repo `slug`, `owner/name`, that
@@ -123,9 +169,15 @@ fn hex(sha: &str) -> bool {
 
 /// One answer from the GitHub API, or nothing when there was none.
 fn get<T: serde::de::DeserializeOwned>(url: &str, token_file: Option<&Path>) -> Option<T> {
-    let mut request = ureq::get(url)
+    let mut config = ureq::get(url)
         .config()
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(15)));
+    // In the daemon, only a proxy its config names, never one from its
+    // environment.
+    if let Some(proxy) = crate::watch::process_proxy() {
+        config = config.proxy(proxy);
+    }
+    let mut request = config
         .build()
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -325,6 +377,52 @@ mod tests {
         assert_eq!(slug("/srv/git/demo.git"), None);
         assert_eq!(slug("https://example.com/octo/demo.git"), None);
         assert_eq!(slug("https://github.com/octo"), None);
+    }
+
+    #[test]
+    fn github_is_only_ever_the_host() {
+        for url in [
+            "https://evil.example/github.com/octo/demo.git",
+            "https://github.com.evil.example/octo/demo.git",
+            "https://evilgithub.com/octo/demo.git",
+            "https://github.com@evil.example/octo/demo.git",
+            "ssh://git@evil.example/github.com/octo/demo.git",
+            "git@evil.example:github.com/octo/demo.git",
+            "evil.example:github.com:octo/demo.git",
+            "/srv/github.com/octo/demo.git",
+            "file:///srv/github.com/octo/demo.git",
+            "https://github.com:evil/octo/demo.git",
+            // Where the address's own reader ends the host before the `@`.
+            "https://evil.example?@github.com/octo/demo.git",
+            "https://evil.example#@github.com/octo/demo.git",
+            "https://evil.example\\@github.com/octo/demo.git",
+            "ssh://git@evil.example?@github.com/octo/demo.git",
+            // Where git decodes `%xx` and so ends the host before the `@`.
+            "ssh://evil.example%2f@github.com/octo/demo.git",
+            "https://evil.example%2f@github.com/octo/demo.git",
+            "git://evil.example%2f@github.com/octo/demo.git",
+            // A path on this machine, as git reads one with a `/` before
+            // the first `:`.
+            "evil/x@github.com:octo/demo.git",
+            "./git@github.com:octo/demo.git",
+            // Names GitHub gives no repo, which would go into the API's
+            // address as they are.
+            "https://github.com/octo/demo?per_page=1",
+            "https://github.com/octo/demo#x",
+            "https://github.com/../demo.git",
+            "https://github.com/octo/..",
+            "https://github.com/octo/de%2fmo.git",
+            "git@github.com:octo/de mo.git",
+        ] {
+            assert_eq!(slug(url), None, "{url}");
+        }
+        let want = Some(("octo".to_string(), "demo".to_string()));
+        assert_eq!(
+            slug("https://x-access-token@github.com/octo/demo.git"),
+            want
+        );
+        assert_eq!(slug("https://GitHub.com/octo/demo.git"), want);
+        assert_eq!(slug("ssh://git@github.com:22/octo/demo.git"), want);
     }
 
     #[test]

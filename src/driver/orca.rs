@@ -77,7 +77,7 @@ struct Answer {
 struct Listing {
     #[serde(default, deserialize_with = "flag")]
     truncated: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "allowlist::list")]
     worktrees: Option<Vec<Keyed<Worktree>>>,
 }
 
@@ -90,7 +90,7 @@ struct Worktree {
     path: Option<String>,
     #[serde(default, rename = "workspaceKind", deserialize_with = "short_string")]
     kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "allowlist::list")]
     agents: Option<Vec<Keyed<Agent>>>,
 }
 
@@ -402,7 +402,8 @@ impl Driver for Orca {
         let cli = driver
             .cli
             .clone()
-            .unwrap_or_else(|| PathBuf::from(default_cli()));
+            .or_else(|| super::trusted_program(default_cli()))
+            .ok_or(Condition::Absent)?;
         let mut command = command(
             &cli,
             driver.home.as_deref(),

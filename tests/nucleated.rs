@@ -532,6 +532,32 @@ fn init_writes_a_first_config_the_daemon_can_read() {
 }
 
 #[test]
+fn init_writes_a_config_only_its_owner_can_change_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    let home = Home::new();
+    let root = home.dir.join("work");
+    fs::create_dir_all(&root).unwrap();
+    let mut command = home.nucleated();
+    command.args(["init", "--env", "demo", "--root", root.to_str().unwrap()]);
+    // SAFETY: `umask` is async-signal-safe and touches no memory.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let out = run(&mut command, "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mode = fs::metadata(home.config_file())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
 fn the_unit_runs_the_daemon_as_a_user_service_and_asks_for_no_privileges() {
     let home = Home::new();
     let unit = String::from_utf8(run(home.nucleated().arg("unit"), "").stdout).unwrap();
@@ -541,6 +567,31 @@ fn the_unit_runs_the_daemon_as_a_user_service_and_asks_for_no_privileges() {
     assert!(has("Restart=always"));
     assert!(has("RestartSec=5"));
     assert!(has("NoNewPrivileges=yes"));
+    for hardened in [
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "SystemCallArchitectures=native",
+    ] {
+        assert!(has(hardened), "the unit lacks {hardened}");
+    }
+    // What it runs by name comes from the system's own folders, never from
+    // one in the agent user's home.
+    let path = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("Environment=PATH="))
+        .expect("a PATH of its own");
+    assert!(path
+        .split(':')
+        .all(|dir| dir.starts_with("/usr/") || dir == "/sbin" || dir == "/bin"));
+    // In a user unit these turn on PrivateUsers, and podman exec then
+    // cannot reach the containers.
+    for breaks_podman in ["ProtectSystem", "PrivateTmp", "ProtectHome", "PrivateUsers"] {
+        assert!(
+            !unit.contains(breaks_podman),
+            "the unit has {breaks_podman}"
+        );
+    }
     // A user unit: started for the agent user, never as root or another user.
     assert!(has("WantedBy=default.target"));
     for forbidden in [
@@ -836,16 +887,25 @@ fn refresh_signs_in_to_github_with_the_environments_token_file() {
         &rig.upstream.join(".git"),
         "Basic eC1hY2Nlc3MtdG9rZW46Z2hzX2NsaWVudF9hX3Rva2Vu",
     );
-    let bare = rig.bare();
-    git(
-        &bare,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &format!("{github}/octo/web.git"),
-        ],
+    // A refresh fetches from the address kept for the repo, not from its
+    // config's origin, so the repo is cloned from GitHub's stand-in, signed
+    // in as this environment.
+    fs::remove_dir_all(rig.bare()).unwrap();
+    fs::write(
+        rig.home.gitconfig(),
+        format!(
+            "[credential \"{github}\"]\n\thelper = \"!f() {{ echo username=x-access-token; \
+             echo password=ghs_client_a_token; }}; f\"\n"
+        ),
+    )
+    .unwrap();
+    let cloned = run(
+        rig.nucleate()
+            .args(["clone", &format!("{github}/octo/web.git")]),
+        "",
     );
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let bare = rig.bare();
     let token_file = rig.home.dir.join("client-a-github-token");
     fs::write(&token_file, "ghs_client_a_token\n").unwrap();
     rig.configure_with(

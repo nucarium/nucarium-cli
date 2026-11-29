@@ -141,17 +141,30 @@ fn header_value(text: &str) -> String {
     }
 }
 
-/// The bearer token for the address, from a file only its owner can read.
-/// `Err` when the config names a file that cannot be used: a post that was
-/// meant to carry a token is not sent without one.
-fn token(file: Option<&Path>) -> Result<Option<String>, ()> {
+/// The most sessions told of as waiting in one outage. More than this many
+/// waiting at once while Watch cannot be reached is no longer news, and the
+/// box posts no more of them until Watch is heard from again.
+pub const MAX_WAITS_TOLD: usize = 20;
+
+/// The bearer token for the address, from a file only its owner can read:
+/// a plain file, not a link, small, and none of `avoid`, the files the box
+/// keeps its own credentials in, by any name. `Err` when the config names a
+/// file that cannot be used: a post that was meant to carry a token is not
+/// sent without one.
+fn token(file: Option<&Path>, avoid: &[PathBuf]) -> Result<Option<String>, ()> {
     let Some(file) = file else {
         return Ok(None);
     };
     if paths::mode(file).is_some_and(|mode| mode & 0o077 != 0) {
         return Err(());
     }
-    let text = fs::read_to_string(file).map_err(|_| ())?;
+    if avoid
+        .iter()
+        .any(|credential| crate::settings::same_file(file, credential))
+    {
+        return Err(());
+    }
+    let text = paths::read_plain(file, 4096).map_err(|_| ())?;
     let token = text.trim();
     (!token.is_empty() && token.bytes().all(|c| c.is_ascii_graphic()))
         .then(|| Some(token.to_string()))
@@ -160,7 +173,7 @@ fn token(file: Option<&Path>) -> Result<Option<String>, ()> {
 
 /// Whether the notifier could post with this config, and why not otherwise.
 /// For `nucleated check`: it sends nothing.
-pub fn usable(target: &Notify) -> Result<(), &'static str> {
+pub fn usable(target: &Notify, avoid: &[PathBuf]) -> Result<(), &'static str> {
     let Some(file) = target.token_file.as_deref() else {
         return Ok(());
     };
@@ -170,18 +183,19 @@ pub fn usable(target: &Notify) -> Result<(), &'static str> {
     if paths::mode(file).is_some_and(|mode| mode & 0o077 != 0) {
         return Err("the token file is readable by others; it must be 600");
     }
-    token(Some(file))
+    token(Some(file), avoid)
         .map(|_| ())
         .map_err(|()| "the token file does not hold a token")
 }
 
 /// One attempt, no redirects: an ntfy-shaped webhook, as Watch sends one,
 /// with no alert id and no link.
-fn send(target: &Notify, post: &Post, timeout: Duration) -> bool {
-    let Ok(token) = token(target.token_file.as_deref()) else {
+fn send(target: &Notify, post: &Post, timeout: Duration, outbound: &Outbound) -> bool {
+    let Ok(token) = token(target.token_file.as_deref(), &outbound.avoid) else {
         return false;
     };
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(crate::watch::configured_proxy(outbound.proxy.as_deref()))
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         // A redirect could carry the token to another host.
@@ -203,6 +217,14 @@ fn send(target: &Notify, post: &Post, timeout: Duration) -> bool {
     request
         .send(post.body.as_str())
         .is_ok_and(|response| (200..300).contains(&response.status().as_u16()))
+}
+
+/// How a post leaves the box: through the config's proxy, if any, and with
+/// a token from none of the box's own credential files.
+#[derive(Debug, Clone, Default)]
+pub struct Outbound {
+    pub proxy: Option<String>,
+    pub avoid: Vec<PathBuf>,
 }
 
 pub struct Notifier {
@@ -345,6 +367,9 @@ impl Notifier {
                 )
             });
         }
+        if self.saved.told.len() >= MAX_WAITS_TOLD {
+            return None;
+        }
         let wait = waiting
             .iter()
             .find(|wait| !self.saved.told.contains(&wait.key()))?;
@@ -366,18 +391,19 @@ impl Notifier {
     }
 
     /// Post what is due, one post a turn. `target` is the config's `[notify]`
-    /// table while the box reports to Watch, and nothing otherwise.
-    /// `waiting` is every session whose "needs input" Watch has not heard.
+    /// table, and how a post leaves the box, while the box reports to Watch,
+    /// and nothing otherwise. `waiting` is every session whose "needs input"
+    /// Watch has not heard.
     pub fn tick(
         &mut self,
-        target: Option<&Notify>,
+        target: Option<(&Notify, &Outbound)>,
         machine: &str,
         waiting: &[Waiting],
         timings: &Timings,
         now: Instant,
         wall: SystemTime,
     ) {
-        let Some(target) = target else {
+        let Some((target, outbound)) = target else {
             self.forget();
             return;
         };
@@ -387,14 +413,14 @@ impl Notifier {
         let Some((post, settles)) = self.next(target, machine, waiting, now, wall) else {
             return;
         };
-        if !send(target, &post, timings.http_timeout) {
+        if !send(target, &post, timings.http_timeout, outbound) {
             if self.backoff.is_none() {
                 log("a post to the notify address was not delivered; will retry");
             }
             // Tried again as a failed batch of events is: ever less often.
             let wait = self.backoff.unwrap_or(timings.backoff_min);
             self.backoff = Some((wait * 2).min(timings.backoff_max));
-            self.retry_at = Some(now + jittered(wait, timings.jitter));
+            self.retry_at = Some(crate::daemon::later(now, jittered(wait, timings.jitter)));
             return;
         }
         match settles {
@@ -451,20 +477,73 @@ mod tests {
     fn a_token_is_read_only_from_a_file_its_owner_alone_can_read() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("token");
-        assert_eq!(token(None), Ok(None));
-        assert_eq!(token(Some(&file)), Err(()));
+        assert_eq!(token(None, &[]), Ok(None));
+        assert_eq!(token(Some(&file), &[]), Err(()));
         paths::write_private(&file, b"tk_abc123\n").unwrap();
-        assert_eq!(token(Some(&file)), Ok(Some("tk_abc123".to_string())));
+        assert_eq!(token(Some(&file), &[]), Ok(Some("tk_abc123".to_string())));
         paths::write_private(&file, b"two words\n").unwrap();
-        assert_eq!(token(Some(&file)), Err(()));
+        assert_eq!(token(Some(&file), &[]), Err(()));
         paths::write_private(&file, b"\n").unwrap();
-        assert_eq!(token(Some(&file)), Err(()));
+        assert_eq!(token(Some(&file), &[]), Err(()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             paths::write_private(&file, b"tk_abc123\n").unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(token(Some(&file)), Err(()));
+            assert_eq!(token(Some(&file), &[]), Err(()));
         }
+    }
+
+    #[test]
+    fn the_boxs_own_credentials_are_never_read_as_the_notify_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch = dir.path().join("token");
+        paths::write_private(&watch, b"nuc_4m7q1x8z5b6n2f9k_3Yt0v1c2\n").unwrap();
+        let avoid = vec![watch.clone()];
+        assert_eq!(token(Some(&watch), &avoid), Err(()));
+        // Planted later under another name: a link, or the same file twice.
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&watch, &linked).unwrap();
+        assert_eq!(token(Some(&linked), &avoid), Err(()));
+        assert_eq!(token(Some(&linked), &[]), Err(()), "a link is never read");
+        let hard = dir.path().join("hard");
+        fs::hard_link(&watch, &hard).unwrap();
+        assert_eq!(token(Some(&hard), &avoid), Err(()));
+    }
+
+    #[test]
+    fn an_outage_tells_of_no_more_than_a_set_number_of_waiting_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut notifier = Notifier::new(dir.path());
+        let target = Notify {
+            url: "http://127.0.0.1:9/topic".into(),
+            token_file: None,
+            after: Duration::from_secs(120),
+        };
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        notifier.heartbeat_failed(true, start, wall);
+        notifier.saved.announced = true;
+        notifier.saved.told = (0..MAX_WAITS_TOLD)
+            .map(|n| format!("client-a/s{n}@1"))
+            .collect();
+        let more = Waiting {
+            env: "client-a".into(),
+            session_id: "s-more".into(),
+            since_ms: 1,
+        };
+        assert!(notifier
+            .next(
+                &target,
+                "agentbox",
+                std::slice::from_ref(&more),
+                start,
+                wall
+            )
+            .is_none());
+        notifier.saved.told.pop();
+        assert!(notifier
+            .next(&target, "agentbox", &[more], start, wall)
+            .is_some());
     }
 }

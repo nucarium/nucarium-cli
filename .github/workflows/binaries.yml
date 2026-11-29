@@ -1,12 +1,18 @@
 name: Binaries
 
 # When a release is published, build nucleate and nucleated for every target,
-# attach the archives and their checksums to that release, and tell the two
-# repositories that pin a release: the Homebrew tap, which rewrites its
-# formula, and the box recipe, which moves its pin.
+# attach the archives, their checksums and their build attestations to that
+# release, and tell the two repositories that pin a release: the Homebrew tap,
+# which rewrites its formula, and the box recipe, which moves its pin.
 #
 # The version is the release's tag. Cargo.toml carries a placeholder, and this
-# workflow writes the real version into it before building.
+# workflow writes the real version into it, and into Cargo.lock, before
+# building. A tag whose commit is not on main is refused.
+#
+# The builds hold no token that can write. The checksums and the attestations
+# are made in a later job, from the archives the builds uploaded, and an asset
+# already on the release is never replaced: run the release again rather than
+# re-run a failed attach.
 
 on:
   release:
@@ -23,7 +29,25 @@ env:
   TAG: ${{ github.event.release.tag_name }}
 
 jobs:
+  # Only a release made from main is built.
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      # The commit the release's tag named when it was published, with
+      # main's history. The builds check out the same commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a release tag on main
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: .github/scripts/require-release-tag.sh
+
   build:
+    needs: tag
     strategy:
       matrix:
         include:
@@ -43,22 +67,30 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      # On a release event the default ref is the release's tag.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # The version goes into the package's own entries in Cargo.toml and
+      # Cargo.lock and nowhere else, so --locked below still holds every
+      # dependency to the lockfile.
       - name: Take the version from the tag
         run: |
           if ! printf '%s\n' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
             echo "::error::The release tag \"$TAG\" is not a version like v1.2.3."
             exit 1
           fi
-          VERSION=${TAG#v} perl -pi -e 'if (!$done && s/^version = "[^"]*"/version = "$ENV{VERSION}"/) { $done = 1 }' Cargo.toml
+          export VERSION=${TAG#v}
+          perl -pi -e 'if (!$done && s/^version = "[^"]*"/version = "$ENV{VERSION}"/) { $done = 1 }' Cargo.toml
+          perl -0pi -e 's/(\[\[package\]\]\nname = "nucleate"\nversion = )"[^"]*"/$1"$ENV{VERSION}"/' Cargo.lock
           grep -m1 '^version = ' Cargo.toml
+          grep -A1 '^name = "nucleate"$' Cargo.lock | grep -qx "version = \"$VERSION\""
       - name: Install the musl toolchain
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup target add "$TARGET"
-      - run: cargo test
-      - run: cargo build --release --target "$TARGET"
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target "$TARGET"
       # The Intel macOS build cannot run on the Apple silicon runner, so it is
       # the one archive whose version is not read back here.
       - name: Check the binaries carry the release's version
@@ -69,18 +101,11 @@ jobs:
             test "$out" = "$bin ${TAG#v}" || { echo "::error::$bin reports \"$out\", not ${TAG#v}"; exit 1; }
           done
       - name: Package
-        run: |
-          name="nucleate-$TAG-$TARGET"
-          tar -C "target/$TARGET/release" -czf "$name.tar.gz" nucleate nucleated
-          # shasum is on both the Linux and the macOS runners, and writes the
-          # same "<hash>  <file>" line that sha256sum does.
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-      - uses: actions/upload-artifact@v7
+        run: tar -C "target/$TARGET/release" -czf "nucleate-$TAG-$TARGET.tar.gz" nucleate nucleated
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
-          path: |
-            nucleate-*.tar.gz
-            nucleate-*.tar.gz.sha256
+          path: nucleate-*.tar.gz
           if-no-files-found: error
 
   # Attached once every target has built, so a release never holds half a set.
@@ -89,15 +114,36 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # For the build attestations.
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+      # Each "<hash>  <file>" line is made here, from the archive that will be
+      # attached.
+      - name: Write the checksums
+        working-directory: dist
+        run: |
+          set -- nucleate-"$TAG"-*.tar.gz
+          test "$#" -eq 4
+          for archive in "$@"; do
+            sha256sum "$archive" > "$archive.sha256"
+          done
+          cat ./*.sha256
+      # Records that this workflow, from this tag, made these archives. The
+      # tap and the box recipe check it before they pin a release.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/nucleate-*.tar.gz
+      # Without --clobber: an asset already on the release stays as it is,
+      # and this step fails.
       - name: Attach the archives to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" dist/*
 
   # Tells the two repositories that pin a release of nucleate, each with the
   # version and the four checksums:
@@ -106,11 +152,13 @@ jobs:
   #   nucarium/nucarium-ansible  moves the box recipe's pin, which releases the
   #                              recipe, which in turn moves the installer's pin
   #
-  # Each does the rest itself. The Robot App must be installed on both; if one
-  # cannot be told, its half of this job fails and the release is still whole.
+  # Each does the rest itself, and checks the release for itself first. The
+  # Robot App must be installed on both; if one cannot be told, its half of
+  # this job fails and the release is still whole.
   announce:
     needs: attach
     runs-on: ubuntu-latest
+    environment: release
     strategy:
       fail-fast: false
       matrix:
@@ -118,23 +166,26 @@ jobs:
     env:
       REPOSITORY: ${{ matrix.repository }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+      # Enough to send the one repository being told a message, and nothing
+      # else.
       - name: Generate Robot App token for the repository being told
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app-token
         with:
           app-id: ${{ secrets.GH_APP_ID }}
           private-key: ${{ secrets.GH_PRIVATE_KEY }}
           owner: nucarium
           repositories: ${{ matrix.repository }}
+          permission-contents: write
       - name: Send the version and the checksums
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          sum() { cut -d' ' -f1 "dist/nucleate-$TAG-$1.tar.gz.sha256"; }
+          sum() { sha256sum "dist/nucleate-$TAG-$1.tar.gz" | cut -d' ' -f1; }
           jq -n \
             --arg version "${TAG#v}" \
             --arg mac_arm "$(sum aarch64-apple-darwin)" \

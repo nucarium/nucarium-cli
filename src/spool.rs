@@ -8,9 +8,11 @@
 //! There is more than one. Each container environment writes its own folder,
 //! `<state_dir>/spools/<environment>/`, mounted where the shared one would
 //! be, so its hook writes it as it always has; the daemon knows which
-//! environment a record came from by the folder it is in. Host environments,
-//! the daemon itself, and containers started before their own folder existed
-//! write the shared one, `<state_dir>/spool`. A folder a container writes is
+//! environment a record came from by the folder it is in. Host environments
+//! write the shared one, `<state_dir>/spool`, which speaks only for those
+//! with no driver, and the daemon its own, `<state_dir>/spools/.daemon`. A
+//! container started before its own folder existed is not heard until it
+//! starts again. A folder a container writes is
 //! read as hostile: regular files only, never through a link, never more
 //! than [`MAX_FILE`] of one, never more than a set number in one pass. A
 //! file is looked at by its name in the folder held open, before anything
@@ -36,6 +38,45 @@ pub const MAX_SET_ASIDE_PER_PASS: usize = 16;
 /// The most bytes a spool file may hold. The largest record that fits the
 /// contract is a few kilobytes; anything bigger is no record, and is not read.
 pub const MAX_FILE: u64 = 64 * 1024;
+
+/// How far ahead of the daemon's clock a record may say it was written. A
+/// hook and the daemon read one clock; a driver's look spaces its events a
+/// millisecond apart. A record from further ahead than this is not taken:
+/// an id that sorts after every real one would otherwise hold its session's
+/// state still.
+pub const CLOCK_SKEW: Duration = Duration::from_secs(300);
+
+/// When an event happened, as its id says: the Unix millisecond in the first
+/// 48 bits of a UUIDv7, the only id this program makes. Nothing for any other
+/// id.
+pub fn event_time_ms(event_id: &str) -> Option<u64> {
+    let bytes = event_id.as_bytes();
+    if bytes.len() != 36 {
+        return None;
+    }
+    let shaped = bytes.iter().enumerate().all(|(at, c)| match at {
+        8 | 13 | 18 | 23 => *c == b'-',
+        14 => *c == b'7',
+        19 => matches!(c, b'8' | b'9' | b'a' | b'b'),
+        _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+    });
+    if !shaped {
+        return None;
+    }
+    u64::from_str_radix(&format!("{}{}", &event_id[..8], &event_id[9..13]), 16).ok()
+}
+
+/// Whether the daemon takes a record for the time it bears: an id this
+/// program makes, of a time no older than `max_age` and no further ahead
+/// than [`CLOCK_SKEW`], and a hook time no further ahead either. Anything
+/// else is no event any hook wrote, and would never age out of the spool.
+pub fn timely(record: &Record, now_ms: u64, max_age: Duration) -> bool {
+    let skew = CLOCK_SKEW.as_millis() as u64;
+    let latest = now_ms.saturating_add(skew);
+    let earliest = now_ms.saturating_sub(u64::try_from(max_age.as_millis()).unwrap_or(u64::MAX));
+    event_time_ms(&record.event.event_id).is_some_and(|at| (earliest..=latest).contains(&at))
+        && record.at_ms <= latest
+}
 
 /// What a spool file holds: the envelope, and facts that stay on the box.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +172,13 @@ fn set_aside_name(event_id: &str, origin: &str) -> String {
 /// environment's key can start with `_`.
 const SHARED_ORIGIN: &str = "_shared";
 
+/// The daemon's own spool folder, for what it writes itself: its drivers'
+/// looks, what sessions left behind, and the end of a session whose agent
+/// has gone. Under `spools/`, where no container mounts it; a name no
+/// environment can have.
+const DAEMON_FOLDER: &str = ".daemon";
+const DAEMON_ORIGIN: &str = "_daemon";
+
 fn file_name(event_id: &str) -> String {
     format!("{event_id}.json")
 }
@@ -190,6 +238,18 @@ impl Spool {
             configured: false,
             limit: usize::MAX,
         })
+    }
+
+    /// The daemon's own spool folder: what it writes for any environment,
+    /// read as it reads a container's, never through a link.
+    pub fn of_daemon(state_dir: &Path) -> Spool {
+        Spool {
+            dir: spools_dir(state_dir).join(DAEMON_FOLDER),
+            set_aside: Some((set_aside_dir(state_dir), DAEMON_ORIGIN.to_string())),
+            legacy: false,
+            configured: false,
+            limit: usize::MAX,
+        }
     }
 
     /// Look at no more than `limit` entries of a folder in one pass. A
@@ -257,6 +317,18 @@ impl Spool {
     /// stays cheap for the hook however large the spool has grown.
     pub fn holds_at_least(&self, limit: usize) -> bool {
         fs::read_dir(&self.dir).is_ok_and(|entries| entries.take(limit).count() >= limit)
+    }
+
+    /// Remove every event waiting in this folder, up to its limit, and say
+    /// how many were removed.
+    pub fn clear(&self) -> usize {
+        let Ok(own) = self.own() else {
+            return 0;
+        };
+        event_ids(own.names(self.limit))
+            .iter()
+            .filter(|id| own.unlink(&file_name(id)).is_ok())
+            .count()
     }
 
     /// Read one event, or nothing if its file is not a valid record.

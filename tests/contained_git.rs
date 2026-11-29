@@ -15,7 +15,9 @@
 mod common;
 
 use common::gate::{self, mark, MARK};
-use common::{contract, git, remote_of, run, stderr, stdout_json, Mock, Reply, Request, Rig};
+use common::{
+    contract, git, install_program, remote_of, run, stderr, stdout_json, Mock, Reply, Request, Rig,
+};
 use nucleate::driver::{END_GRACE, END_LIMIT};
 use nucleate::envelope::{unix_ms, Draft, Envelope, EventType};
 use nucleate::reporter::{Counts, Reporter};
@@ -40,12 +42,7 @@ struct Boxed {
 }
 
 fn script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let fresh = path.with_extension("new");
-    fs::write(&fresh, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::rename(&fresh, path).unwrap();
+    install_program(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
 fn boxed() -> Boxed {
@@ -142,7 +139,7 @@ fn censuses(rig: &Rig) -> usize {
 }
 
 fn outcomes_spooled(rig: &Rig) -> usize {
-    rig.spooled()
+    rig.spooled_by_daemon()
         .iter()
         .filter(|record| record["event"]["type"] == "outcome")
         .count()
@@ -621,7 +618,7 @@ fn whatever_a_container_prints_in_place_of_an_answer_is_known_as_nothing() {
     ask_for_outcome(rig);
     boxed.reporter().tick(&rig.settings(), SystemTime::now());
     assert_eq!(outcomes_spooled(rig), 1);
-    let spooled = rig.spooled().len();
+    let spooled = rig.spooled_by_daemon().len();
     for (what, does) in hostile {
         rig.container_does("agent-env-client-a", &does);
         let hangs = does.contains("sleep 60");
@@ -645,7 +642,7 @@ fn whatever_a_container_prints_in_place_of_an_answer_is_known_as_nothing() {
             "{what} took {:?}",
             seen.took
         );
-        assert_eq!(rig.spooled().len(), spooled, "{what}");
+        assert_eq!(rig.spooled_by_daemon().len(), spooled, "{what}");
         // Cleanup knows nothing either, and removes nothing. (One that
         // hangs is given its full minute there.)
         if !hangs {
@@ -770,7 +767,7 @@ fn no_string_a_container_hands_over_but_names_words_and_numbers_is_taken() {
         &format!("exec cat '{}'", file.display()),
     );
     // Checked as the host checks an answer about the whole nucleus.
-    let spooled = rig.spooled().len();
+    let spooled = rig.spooled_by_daemon().len();
     for (field, answer) in &marked {
         assert!(answer.to_string().contains(MARK), "{field}");
         fs::write(&file, answer.to_string()).unwrap();
@@ -817,7 +814,7 @@ fn no_string_a_container_hands_over_but_names_words_and_numbers_is_taken() {
         fs::write(&file, answer.to_string()).unwrap();
         assert!(outcome(&boxed, &session).is_none(), "{field}");
     }
-    assert_eq!(rig.spooled().len(), spooled);
+    assert_eq!(rig.spooled_by_daemon().len(), spooled);
     // The answer as it should be is taken.
     fs::write(&file, good().to_string()).unwrap();
     let _ = fs::remove_file(rig.home.state_dir().join("unsaved.json"));
@@ -879,7 +876,7 @@ fn what_a_real_census_reads_stays_in_the_container() {
     );
     boxed.reporter().tick(&rig.settings(), SystemTime::now());
     assert!(rig
-        .spooled()
+        .spooled_by_daemon()
         .iter()
         .any(|record| record["event"]["type"] == "outcome"));
     gate::tick(rig);
@@ -924,6 +921,7 @@ fn facts_and_a_verdict_come_to_what_the_one_rule_says() {
         github_token_file: None,
         branch_prefix: "workspace".into(),
         github_api: github.url.clone(),
+        checkouts: nucleate::config::CHECKOUTS.into(),
     };
     let workspace = Workspace::new(config).asking_github_at(&github.url);
     let mut judged = 0;
@@ -2663,13 +2661,11 @@ fn a_snapshot_is_signed_where_the_box_signs_its_commits_and_not_where_it_does_no
     assert_eq!(boxed.host_git(), Vec::<String>::new());
 }
 
-/// Put a link in place of the `web` worktree's `HEAD`, as a container can.
-fn head_behind_a_link(rig: &Rig) {
+/// Put what names no commit in the `web` worktree's `HEAD`, as a
+/// container can. (A link there is refused before git runs at all.)
+fn head_out_of_shape(rig: &Rig) {
     let head = rig.bare().join("worktrees/web/HEAD");
-    let elsewhere = rig.home.dir.join("elsewhere-HEAD");
-    fs::copy(&head, &elsewhere).unwrap();
-    fs::remove_file(&head).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &head).unwrap();
+    fs::write(&head, "not a ref\n").unwrap();
 }
 
 #[test]
@@ -2693,7 +2689,7 @@ fn a_snapshot_says_git_failed_where_it_did_and_a_push_refused_where_one_was() {
     assert_eq!(entry["reason"], "the push was refused", "{entry}");
     fs::rename(&away, &rig.upstream).unwrap();
     // Git cannot even start on it: nothing is pushed, and it says so.
-    head_behind_a_link(rig);
+    head_out_of_shape(rig);
     let out = boxed.job("snapshot", &[], None);
     let entry = &stdout_json(&out)[0]["worktrees"][0];
     assert_eq!(entry["action"], "failed", "{entry}");
@@ -2709,7 +2705,7 @@ fn cleanup_says_a_worktree_whose_git_data_is_out_of_shape_could_not_be_read() {
     let rig = &boxed.rig;
     rig.configure_in_container("[housekeeping]\ncleanup_min_age = \"0s\"\n");
     rig.session("fix-login");
-    head_behind_a_link(rig);
+    head_out_of_shape(rig);
     let out = boxed.job("cleanup", &["--dry-run"], None);
     let report = &stdout_json(&out)[0];
     assert_eq!(

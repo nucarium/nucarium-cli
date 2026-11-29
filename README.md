@@ -56,7 +56,9 @@ Everything lives under one workspace root:
     .workspace.json        the session's manifest
     AGENTS.md              a note for the agent, listing the session's repos
     <repo>/                a linked worktree on branch workspace/<session>
-  .seeds/<repo>/           untracked files to copy into new worktrees
+  .seeds/<owner>/<repo>/   untracked files to copy into new worktrees
+  .seeds/_/<repo>/         the same, for a repo with no GitHub owner
+  .seeds/.checkouts/       where a new worktree is checked out before it moves to its session (checkouts in the config)
 ```
 
 Create a nucleus and make a repository available:
@@ -77,12 +79,31 @@ into remote-tracking refs so that fetching never rewrites a branch a session
 has checked out, and records the remote's default branch. It prints one entry
 in the shape `nucleate available` uses, `{ "repo", "label", "bare" }`, with
 `"already_present"`: cloning a repo that is already there, however its owner
-and name are capitalised, finds it and changes nothing.
+and name are capitalised, finds it, keeps `<url>` as its address, and changes
+nothing else. A repo with no GitHub owner is the same repo only when cloned
+from the address kept for it, or when none is kept.
 
 `<url>` is an address git reaches over https or ssh: `https://…`, `ssh://…` or
-`git@host:path`. A folder on this machine, a `file://` address, `git://`, and
-`http://` to anywhere but this machine are refused, and nothing is made: see
-[Git in session repos](#git-in-session-repos).
+`git@host:path`. A folder on this machine, a `file://` address, `git://`,
+`http://` to anywhere but this machine, and ssh to this machine are refused,
+and nothing is made: see [Git in session repos](#git-in-session-repos).
+
+The address is kept, apart from the repo, in `~/.config/nucleated/remotes/`.
+Every fetch and push `nucleate` and the daemon make for the repo goes there,
+whatever the repo's config says later. The first time the daemon looks at a
+nucleus, it keeps, for each repo already there, the address its config has
+then, if the check takes both (with `vetting = "report"`, a repo the check
+refuses only for a key in its config keeps it too). After that, a repo with no address kept, one
+the check refused then or one made since by anything but `nucleate clone`,
+is never fetched or pushed, and says `no remote is kept for <repo>: clone it
+again with nucleate clone and its address`; `nucleate clone <url>` of it
+keeps `<url>` as its address. In a nucleus the daemon does not run,
+`nucleate` keeps for each repo the address its config has when a command you
+run first fetches it; `nucleate mcp`, `nucleate hook-create` and `nucleate
+hook-remove`, which a session's agent starts, keep none. A repo moved
+to its owner folder keeps its address. In a container, no address is kept:
+fetches and pushes go to the repo's `origin`.
+To move a repo to another address, remove it and clone it again.
 
 A repo is available when its clone exists. Its label is `owner/name`, and two
 owners' repos of the same name live side by side. `<owner>` is the repo's
@@ -200,6 +221,12 @@ root = "/home/agent/work"
 github_token_file = "/run/agent-tokens/github"
 # Session branches are named <branch_prefix>/<session>. Default: "workspace".
 branch_prefix = "workspace"
+# Where a new worktree is checked out before it moves into its session: a
+# folder in the nucleus, from its root, that sessions cannot write, on the
+# same mount as .worktrees. Not .repos, .worktrees or .seeds, and not in
+# .repos, a session or a seed folder. Default: ".seeds/.checkouts". In a
+# container whose sessions run with no sandbox, ".worktrees/.checkouts".
+checkouts = ".seeds/.checkouts"
 ```
 
 ## Seed files
@@ -207,8 +234,19 @@ branch_prefix = "workspace"
 A custom worktree hook replaces Claude Code's own `.worktreeinclude` handling,
 and a bare repository has no working files to copy from. So `nucleate` copies
 files matching the repo's committed `.worktreeinclude` from
-`<root>/.seeds/<repo>/`, which only you populate (an `.env`, say). No seed, no
+`<root>/.seeds/<owner>/<repo>/` (`_` for the owner of a repo cloned from
+anywhere but GitHub), which only you populate (an `.env`, say). No seed, no
 copy, no error.
+
+Seeds in `<root>/.seeds/<repo>/`, from before owner folders, are still copied,
+but only while the nucleus has one repo of that name and the folder cannot be
+an owner's: not `_`, no other folder of that name in another case, and, for a
+name an owner could have, no folder in it but dotfolders such as `.vscode`.
+Move them to the owner's folder.
+
+A seed is never written through a link the repository commits: a committed
+link where a seed file goes is replaced by the file, and a seed whose folder is
+a committed link is not copied.
 
 ## With Claude Code
 
@@ -348,8 +386,22 @@ Where the credential lives:
 
 `XDG_CONFIG_HOME` moves both. `token_file` in the `[watch]` table moves the
 token, and `login.json` goes beside it. Neither `nucleate` nor `nucleated` uses
-a token file that its group or anyone else can read: they say so and behave as
-if the box were not signed in.
+a token while either file is a link, another user's, or one its group or
+anyone else can read or write: they say so and behave as if the box were not
+signed in. Signing in again for another account drops every event still
+waiting to be sent: what was recorded for one account never reaches another.
+
+`nucleated` reads its config file only while it and its folder are this
+user's or root's and neither its group nor anyone else can write them. Until
+then it keeps the config it had, or does not start, and says which to fix
+with `chmod go-w`. `nucleated init` writes the file mode 600, and makes its
+folder mode 700 when there is none. No request `nucleated` makes
+to Watch, GitHub or `[notify]`, and no fetch or push it has git make over
+https, goes through a proxy unless the config's `proxy` names one:
+`HTTPS_PROXY` and its kin, and a proxy your own git config names, as
+`http.proxy` or for one address as `http.<url>.proxy`, are not read for them. Git is given the config's proxy in its environment, never
+on its command line, where any process could read a password in it.
+`nucleate` uses the proxy its environment names.
 
 ## nucleated
 
@@ -422,12 +474,16 @@ target = "hosted"
 # setup_dir = "/var/lib/nucarium/environments"
 
 # Whether the box runs what Watch asks it to do with a session folder, Push
-# and Clean up (see Worktrees in Watch). Off unless set: each is refused.
+# and Clean up (see Worktrees in Watch). Off unless set: none is taken or run.
 worktree_actions = false
 
 # Whether each session's name is sent to Watch (see Session names). Off
 # unless set: no name is read, kept or sent.
 session_names = false
+
+# The proxy every request the daemon makes goes through: Watch, GitHub,
+# [notify], and git over https. Left out, none.
+# proxy = "http://proxy.internal:3128"
 
 [watch]
 # Only for a Watch API on this machine, in development.
@@ -436,7 +492,7 @@ session_names = false
 
 [heartbeat]
 # Watch names the interval its account expects; the daemon uses the longer of
-# that and this.
+# that and this, and never waits longer than an hour.
 interval = "60s"
 
 # One table per agent server on the box.
@@ -516,7 +572,8 @@ vetting = "enforce"
 # An address of your own, shaped as ntfy takes a post. https, or http on this
 # machine.
 # url = "https://ntfy.sh/your-private-topic"
-# A file holding a bearer token for that address, mode 600.
+# A file holding a bearer token for that address, mode 600, and none of the
+# box's own token files.
 # token_file = "/home/agent/.config/nucleated/notify-token"
 # How long Watch must have been unreachable before the box says so. At least "2m".
 # after = "10m"
@@ -556,9 +613,11 @@ and all mode 600:
 
 | Path | Holds |
 |---|---|
-| `spool/<event_id>.json` | One event waiting to be sent. Written to a temporary name and renamed. Deleted once Watch has it. Host environments and the daemon write here. |
+| `spool/<event_id>.json` | One event waiting to be sent. Written to a temporary name and renamed. Deleted once Watch has it. Host environments' hooks write here. |
 | `spool/rejected/` | Events from `spool/` that Watch refused, set aside before they went to `spools/.rejected/`. Counted and kept for `max_age`, never retried; nothing new goes here. |
 | `spools/<environment>/<event_id>.json` | The same, from a container environment's hook: each container has its own folder, mounted where `spool/` would be. |
+| `spools/.daemon/<event_id>.json` | The same, written by the daemon itself: what its drivers' looks find, what a session left behind, and the end of a session whose agent process has gone. No container has it mounted. |
+| `account.json` | The API and the machine id the box last reported to, so that events recorded for one account are never sent to another. |
 | `spools/.rejected/` | Events from `spool/` and those folders that Watch refused or that are not records. Kept for `max_age`, never retried. No container has it mounted. |
 | `sessions/<environment>/<session_id>.json` | What the box knows about each session: status, since when, repos, branch, when an event for it was last sent, and the agent process its hooks last ran from. `nucleated status` reads these. |
 | `daemon.json` | The daemon's last heartbeat and what it has sent, and the names of the fields it knows and has not sent because Watch has not said it takes them. |
@@ -596,11 +655,24 @@ Type=simple
 ExecStart=%h/.local/bin/nucleated run
 Restart=always
 RestartSec=5
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=default.target
 ```
+
+The unit's `PATH` holds the system's own folders only. A `check` command or a
+`driver_cli` that runs a program from anywhere else names it by its full path.
+`podman`, and Orca's program when `driver_cli` is left out, are taken only from
+a folder on `PATH` that no one but root or this user can change.
+Leave out `ProtectSystem`, `ProtectHome` and `PrivateTmp`: in a user unit each
+turns on `PrivateUsers`, and `podman exec` then cannot reach the containers.
 
 ```bash
 nucleated unit > ~/.config/systemd/user/nucleated.service
@@ -668,6 +740,8 @@ NAME` in every command, and its payload is read only by that agent's adapter.
 The environment is then looked for among those that run that agent, by that
 agent's own config-folder variable or by folder. An environment watched
 through a driver takes any agent's hooks that are run from inside its folder.
+On the host such a hook writes nothing: the driver's looks say what runs
+there.
 
 Each agent has one adapter, in a file of its own under `src/agent/`:
 
@@ -1261,9 +1335,14 @@ The hook writes one file per event. In a container environment that file is
 in the container's own spool folder, `spools/<environment>/`; elsewhere it is
 in `spool/`. The daemon reads both, and reads each container's folder as
 something the container controls: regular files only, never through a link,
-none larger than 64 KiB, and a record only for that folder's environment. A
-container started before its own folder existed goes on writing `spool/`
-until it restarts. The daemon sends "needs input" events as
+none larger than 64 KiB, and a record only for that folder's environment.
+`spool/` speaks only for host environments with no driver; a record there for
+any other environment is removed. A container started before its own folder
+existed is not heard until it restarts. The daemon writes what it learns from
+drivers, and what sessions left, to its own folder, `spools/.daemon/`. A
+record is taken only with an id this program makes, from no more than five
+minutes ahead of the daemon's clock and no older than `max_age`. The daemon
+sends "needs input" events as
 soon as it sees them, and everything else every ten seconds or as soon as 50
 are waiting, at most 100 to a request. A failed send is retried after one
 second, doubling to a ceiling of five minutes, with jitter; after an outage the
@@ -1274,9 +1353,10 @@ An event Watch refuses (a 4xx other than 401, 408 and 429, or an entry in the
 response's `rejected` list) moves to `spools/.rejected/`, which no container
 has mounted, and is not retried. If
 Watch rejects the token (401), the daemon keeps the spool, stops sending, and
-`nucleated status` says to run `nucleate login`. Past `max_events` the oldest
-routine events are dropped first and an unsent "needs input" last; events older
-than `max_age` are dropped.
+`nucleated status` says to run `nucleate login`. `max_events` holds for each
+environment apart: past it, that environment's oldest routine events are
+dropped first and its unsent "needs input" last, and no other environment's
+are touched. Events older than `max_age` are dropped.
 
 With no target, events update the local state and their spool files are deleted
 once applied.
@@ -1392,7 +1472,7 @@ never to Nucarium. The machine token is Watch's and is sent to nothing else.
 
 A session that started waiting before the box had spoken is told of right
 after the first post. A session that is answered and waits again is told of
-again; the same wait never is. `notify.json` records what was posted, so
+again; the same wait never is. One outage tells of 20 waits at most. `notify.json` records what was posted, so
 restarting the daemon in the middle of an outage repeats nothing. A post that
 fails is tried again after a second, doubling to five minutes. If Watch comes
 back before the first post was ever delivered, neither it nor the "again" post
@@ -1445,18 +1525,38 @@ there:
   `core.logallrefupdates`, `core.ignorecase`, `core.precomposeunicode`,
   `core.hooksPath`, `remote.<name>.url`, `remote.<name>.fetch`,
   `branch.<name>.remote`, `branch.<name>.merge`,
-  `branch.<name>.vscode-merge-base`, `extensions.worktreeConfig`, and any
-  `gc.<key>` set to a number. These are what `git clone`, `git worktree add`
+  `branch.<name>.vscode-merge-base`, `extensions.worktreeConfig`, any
+  `gc.<key>` set to a number, and `filter.lfs.clean`, `filter.lfs.smudge`,
+  `filter.lfs.process` and `filter.lfs.required` set to what `git lfs
+  install` writes. These are what `git clone`, `git worktree add`, `git lfs`
   and `nucleate` write, and the branch keys `nucleate hook-create` adds for
   each session. A `remote.<name>.url` must be an address git reaches over
   https or ssh (`https://…`, `ssh://…`, `git@host:path`; `http://` only to
-  this machine), or the repo is refused: a remote that is a folder on this machine has a push run that
-  folder's hooks and lets a fetch read any repo on the box, and `ext::` and
-  the like name a program outright. A repo's `credential.*` and `url.*.insteadOf` are not on the
-  list: a fetch uses the agent user's own credential helper and rewrites, from
-  the global config below, and never a repo's. Where a `github_token_file` is
+  this machine, and ssh never to it), or the repo is refused: a remote that is a folder on this machine has a push run that
+  folder's hooks and lets a fetch read any repo on the box, ssh to this
+  machine does the same, and `ext::` and the like name a program outright.
+  Fetches and pushes go to the address kept for the repo when it was cloned
+  (see [Layout](#layout)), not to the one in its config. A repo's `credential.*`, `url.*`
+  and `http.*` are not on the list: a fetch uses the agent user's own
+  credential helper and `url.*.insteadOf` rewrites, from the global config
+  below, and never a repo's. Git is given the kept address as a remote named
+  for that one fetch or push, so no remote in a repo's config named as the
+  address is read in its place. Just before each fetch or push, git is asked
+  where the kept address leads from the repo; if that is not where the
+  `url.*.insteadOf` of the global config below leads it for that repo,
+  nothing is fetched or pushed. A push is given
+  the kept address as its push address too, so `pushInsteadOf` does not
+  change where it goes. Where a `github_token_file` is
   set, the helper for `https://github.com` is replaced on the command line by
   one that reads that file; only the file's path is on the command line.
+- It refuses a repo whose git folder holds a link anywhere in it but among
+  its loose objects and packs, and one with `objects/info/alternates`, which
+  reads another repo's objects as its own. In the repos of a driver's
+  worktrees, which are your own, it refuses only a link at `FETCH_HEAD`,
+  `packed-refs`, `logs`, `refs` or `objects`. A fetch never writes
+  `FETCH_HEAD`, git starts no `gc` or `maintenance` of its own after a call,
+  and `git worktree prune` is done by `nucleate` itself, which removes a
+  link in `worktrees/` and never what it names.
 - It refuses a worktree with no `.git` of its own, or one whose `.git`, or
   whose `commondir`, leads outside the nucleus's `.repos/`, or nowhere. It
   then hands git a worktree's folders as it checked them, so a worktree's
@@ -1465,6 +1565,12 @@ there:
   choosing: their config is checked, and where they point is not, unless the
   driver runs in a container. Then they must point inside the folders of the
   environments in that container.
+- It checks a new worktree out in the checkouts folder (`.seeds/.checkouts`
+  unless the config names another) and moves it into its session. When that
+  folder cannot be made or written, has a link on its way, or is on another
+  volume than `.worktrees`, nothing is checked out. A folder a checkout
+  stopped part way leaves there is removed later, and so is a file or a link
+  under a name a checkout gives its folder; nothing else there is.
 - It follows no link in place of `.worktrees` or of a session folder, and
   reads a session's manifest only up to 1 MiB and never through a link. It
   writes a session's manifest and `AGENTS.md` as new files put in place of
@@ -1481,12 +1587,38 @@ there:
   `GIT_ATTR_NOSYSTEM=1`), with its own global config (the one its environment
   names in `GIT_CONFIG_GLOBAL`, else `~/.gitconfig`), and with
   `core.hooksPath=/dev/null`, `core.fsmonitor=false`,
-  `core.attributesFile=/dev/null`, `diff.ignoreSubmodules=all`,
-  `protocol.file.allow=never` and `protocol.ext.allow=never` on the
+  `core.attributesFile=/dev/null`, `diff.ignoreSubmodules=all`, and
+  `protocol.allow=never` with only `https`, `ssh` and `http` allowed, on the
   command line, where they win over anything in a repo. That is why `core.hooksPath` may be set: it does nothing.
-  The two `protocol` settings also hold for your own global config: a
+  The `protocol` settings also hold for your own global config: a
   `url.*.insteadOf` there that sends a remote to a folder on this machine no
   longer works for `nucleate` and the daemon.
+- It also gives, on the command line, `core.sshCommand`, `core.askPass`,
+  `gpg.openpgp.program`, `gpg.x509.program`, `gpg.ssh.program`,
+  `push.recurseSubmodules` and `submodule.recurse` the values your global
+  config gives them for that repo, `include` and `includeIf "gitdir:…"`
+  sections included, but not a file an `includeIf` of any other kind brings
+  in, such as `onbranch:` or `hasconfig:`, which hold by what a session can
+  set (or git's defaults), and empties git's list of credential helpers before putting back
+  the ones your global config names for it. A repo's
+  own settings for these never count, even if git reads them. When a file
+  one of those other kinds names is not there, or where it is cannot be
+  told, only the values in your global config file itself are given.
+- It starts git with none of its caller's environment but `PATH`, `HOME`,
+  `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`,
+  `XDG_CONFIG_HOME`, `SSH_AUTH_SOCK`, `GNUPGHOME`, the proxy variables
+  (for `nucleate` only: the daemon's git uses the config's `proxy`),
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_AUTHOR_*`, `GIT_COMMITTER_*`,
+  `EMAIL`, `GH_TOKEN` and `GITHUB_TOKEN`. `GIT_SSH_COMMAND`, `GIT_ASKPASS`,
+  `GIT_ALLOW_PROTOCOL` and the rest are left out.
+- Each call stops after 30 minutes; a fetch or push the daemon makes on its
+  own schedule stops after 5. The fetches and pushes of one housekeeping job
+  over one environment stop after 10 minutes in all, and a host that runs out
+  of time is not tried again in that job, so a remote that never answers
+  holds up no other environment for long.
+- An ssh address is looked up when it is cloned, fetched or pushed, and
+  refused if it cannot be, or if any address it has is this machine's: a
+  loopback, link-local or unspecified address, or one of its own.
 
 `nucleate` always enforces the check; `vetting` in the daemon's config does
 not change it. A command that would run git in a refused repo fails with
@@ -1508,12 +1640,15 @@ count; with the count off, only the log has it. The heartbeat itself is never
 held up by it.
 
 The check runs just before each call, so a session that rewrites a repo's
-config, or adds a `commondir` to a bare repo, between the check and git's own
-read of it could still slip past it. The overrides on the command line hold
-either way.
+config, or adds a `commondir` or a link to a bare repo, between the check and
+git's own read of it could still slip past it. The settings on the command
+line, and the address kept for the repo, hold either way; a filter, diff or
+merge driver, a `url.*.insteadOf` or an `http.*` setting such a config names
+does not.
 
 **Checking a box before enforcing.** A repo set up by hand or by another tool
 may hold a key that is not on the list (`submodule.*`, `pull.rebase`, `lfs.*`,
+a filter other than git-lfs's,
 a `core.hooksPath` set by husky alongside something else). To find out without
 the daemon refusing anything (`nucleate` refuses such a repo either way):
 

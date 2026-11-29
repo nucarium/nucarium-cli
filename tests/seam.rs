@@ -373,15 +373,11 @@ fn a_nucleus_and_a_drivers_folder_that_overlap_are_refused_before_anything_runs(
 }
 
 #[test]
-fn a_hook_run_inside_a_drivers_folder_lands_in_the_drivers_environment() {
+fn a_hook_run_inside_a_drivers_folder_on_the_host_writes_nothing() {
     let (rig, _, worktree) = beside_a_driver();
     hook(&rig, &["Stop"], &worktree);
-    let spooled = rig.spooled();
-    assert_eq!(spooled.len(), 1);
-    assert_eq!(spooled[0]["event"]["env_id"], "orca");
-    assert_eq!(spooled[0]["event"]["branch"], "orca/task-1");
-    // It is no nucleus session, so there is no session folder to keep.
-    assert!(spooled[0].get("workspace").is_none());
+    hook(&rig, &["Stop", "--env", "orca"], &worktree);
+    assert!(rig.spooled().is_empty());
 }
 
 #[test]
@@ -411,12 +407,15 @@ fn a_hook_inside_a_worktree_named_for_a_task_names_the_repository_and_never_the_
     );
     let inside = task.join(format!("{MARK}_src"));
     std::fs::create_dir_all(&inside).unwrap();
-    hook(&rig, &["Stop"], &inside);
+    // The agent there runs with a login whose hooks name its environment.
+    hook(&rig, &["Stop", "--env", "client-a"], &inside);
     let spooled = rig.spooled();
     assert_eq!(spooled.len(), 1);
-    assert_eq!(spooled[0]["event"]["env_id"], "orca");
+    assert_eq!(spooled[0]["event"]["env_id"], "client-a");
     assert_eq!(spooled[0]["event"]["repos"], json!(["web"]));
     assert_eq!(spooled[0]["event"]["branch"], "orca/task-2");
+    // It is no nucleus session, so there is no session folder to keep.
+    assert!(spooled[0].get("workspace").is_none());
     assert_eq!(
         gate::leaks_on_disk(&rig.home.state_dir()),
         Vec::<String>::new()

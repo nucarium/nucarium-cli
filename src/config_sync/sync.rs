@@ -27,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -353,6 +352,8 @@ struct Change {
 /// A plan held against the folder as it is: what would be written, what is
 /// right already, what would go.
 struct Prepared {
+    /// The config folder, held open from the look to the write.
+    folder: Folder,
     plan: Plan,
     changes: Vec<Change>,
     /// Files that are already what the commit says, as they are on disk.
@@ -449,65 +450,173 @@ fn stat(path: &Path) -> Option<Stat> {
     })
 }
 
-/// Where a path under the config folder lands, if getting there passes
-/// through no symbolic link and nothing stands where a file or a folder
-/// should.
-fn destination(config_dir: &Path, path: &str) -> Result<PathBuf, Why> {
-    let parts: Vec<&str> = path.split('/').collect();
-    let mut at = config_dir.to_path_buf();
-    for (index, part) in parts.iter().enumerate() {
-        at.push(part);
-        let last = index + 1 == parts.len();
-        match fs::symlink_metadata(&at) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(Why::UnsafeDestination),
-            Ok(meta) if last && !meta.is_file() => return Err(Why::UnsafeDestination),
-            Ok(meta) if !last && !meta.is_dir() => return Err(Why::UnsafeDestination),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(_) => return Err(Why::UnsafeDestination),
+/// A config folder, held open. Every file under it is looked at, read,
+/// written and removed in the folder that holds it, reached from this one a
+/// folder at a time and never through a link: what an agent leaves in its
+/// config folder, a link swapped in for a folder or a file, a pipe in place
+/// of a file, never sends a read or a write anywhere else, or waits.
+struct Folder(paths::Dir);
+
+impl Folder {
+    /// The folder the environment's config names. That folder itself is
+    /// the owner's to name, a link or not; nothing in it is followed.
+    fn open(config_dir: &Path) -> Result<Folder, Why> {
+        if config_dir.as_os_str().is_empty() {
+            return Err(Why::NoConfigDir);
+        }
+        paths::Dir::open(config_dir, true)
+            .map(Folder)
+            .map_err(|_| Why::NoConfigDir)
+    }
+
+    /// The folder these parts name under this one, made where it is
+    /// missing when `make`. Nothing when, without `make`, one is not there;
+    /// an error when one is there and is not a folder, a link included.
+    fn folder(&self, parts: &[&str], make: bool) -> Result<Option<paths::Dir>, Why> {
+        let mut at = self.0.at(".").map_err(|_| Why::UnsafeDestination)?;
+        for part in parts {
+            let next = if make {
+                at.at_or_make(part, 0o777)
+            } else {
+                at.at(part)
+            };
+            at = match next {
+                Ok(next) => next,
+                Err(error) if !make && error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None)
+                }
+                Err(_) => return Err(Why::UnsafeDestination),
+            };
+        }
+        Ok(Some(at))
+    }
+
+    /// The folder that holds `path`, and the file's name in it.
+    fn parent<'p>(&self, path: &'p str, make: bool) -> Result<Option<(paths::Dir, &'p str)>, Why> {
+        let parts: Vec<&str> = path.split('/').collect();
+        let Some((name, above)) = parts.split_last() else {
+            return Err(Why::UnsafeDestination);
+        };
+        Ok(self.folder(above, make)?.map(|dir| (dir, *name)))
+    }
+
+    /// Whether `path` can be written without passing through a link: no
+    /// part of the way is anything but a folder, and what is at its end,
+    /// if anything, is a regular file.
+    fn check(&self, path: &str) -> Result<(), Why> {
+        let Some((dir, name)) = self.parent(path, false)? else {
+            return Ok(());
+        };
+        match dir.look(name) {
+            Ok(entry) if entry.regular => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(Why::UnsafeDestination),
         }
     }
-    Ok(config_dir.join(path))
+
+    /// What the regular file at `path` looks like. Nothing for anything
+    /// else, or nothing.
+    fn stat(&self, path: &str) -> Option<Stat> {
+        let (dir, name) = self.parent(path, false).ok()??;
+        let entry = dir.look(name).ok().filter(|entry| entry.regular)?;
+        let modified = entry.modified?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Stat {
+            size: entry.looked.len,
+            mtime_s: modified.as_secs(),
+            mtime_ns: entry.modified_ns,
+            executable: entry.mode & 0o111 != 0,
+        })
+    }
+
+    /// The bytes of the regular file at `path`, at most `max` of them.
+    fn read(&self, path: &str, max: u64) -> Option<Vec<u8>> {
+        let (dir, name) = self.parent(path, false).ok()??;
+        dir.read_bytes(name, max).ok()
+    }
+
+    /// Write a file whole, with exactly `mode`: a new file of its own beside
+    /// its place, then renamed over whatever is there, a link included,
+    /// which is replaced and never written through. Folders missing on the
+    /// way are made.
+    fn write(&self, path: &str, bytes: &[u8], mode: u32) -> Result<(), Why> {
+        let (dir, name) = self.parent(path, true)?.ok_or(Why::UnsafeDestination)?;
+        dir.replace_with_mode(name, bytes, mode)
+            .map_err(|_| Why::WriteFailed)
+    }
+
+    /// Remove the file at `path`, and then each folder above it that is
+    /// left empty, up to but not including `keep`, the first part of the
+    /// path. A link is removed, never what it names.
+    fn remove(&self, path: &str, keep: &str) -> Result<(), Why> {
+        let (dir, name) = self.parent(path, false)?.ok_or(Why::WriteFailed)?;
+        dir.unlink(name).map_err(|_| Why::WriteFailed)?;
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.first() != Some(&keep) {
+            return Ok(());
+        }
+        // The folder parts[..at] is removed from parts[..at - 1].
+        for at in (2..parts.len()).rev() {
+            let Ok(Some(above)) = self.folder(&parts[..at - 1], false) else {
+                break;
+            };
+            if above.remove_dir(parts[at - 1]).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ids git would give the files at these paths as they are now, in
+    /// order. Each is read here, as [`Folder::read`] reads one, into a copy
+    /// of the daemon's own in `scratch`, and git is asked of the copies:
+    /// git itself never opens a path in the config folder. A file that
+    /// cannot be read so has no id, which matches none.
+    fn ids(&self, repo: &Repo, scratch: &Path, paths: &[&str]) -> Option<Vec<String>> {
+        let _ = fs::remove_dir_all(scratch);
+        let mut copies = Vec::new();
+        let mut at = Vec::with_capacity(paths.len());
+        for (index, path) in paths.iter().enumerate() {
+            let copy = scratch.join(index.to_string());
+            match self.read(path, MAX_FILE) {
+                Some(bytes) if paths::write_private(&copy, &bytes).is_ok() => {
+                    at.push(Some(copies.len()));
+                    copies.push(copy);
+                }
+                _ => at.push(None),
+            }
+        }
+        let ids = if copies.is_empty() {
+            Some(Vec::new())
+        } else {
+            repo.ids_of(&copies)
+        };
+        let _ = fs::remove_dir_all(scratch);
+        let ids = ids?;
+        Some(
+            at.into_iter()
+                .map(|at| at.map_or_else(String::new, |at| ids[at].clone()))
+                .collect(),
+        )
+    }
 }
 
-/// The settings file on the box, if there is one. An error when it is there
-/// and cannot be read as settings: the entries in it that are owned could
-/// then not be carried over.
-fn settings_on_disk(file: &Path) -> Result<Option<Value>, Why> {
-    match fs::symlink_metadata(file) {
+/// The settings file in the config folder, if there is one. An error when it
+/// is there and cannot be read as settings: the entries in it that are owned
+/// could then not be carried over.
+fn settings_on_disk(folder: &Folder, name: &str) -> Result<Option<Value>, Why> {
+    let Some((dir, name)) = folder.parent(name, false)? else {
+        return Ok(None);
+    };
+    let bytes = match dir.look(name) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(meta) if meta.file_type().is_file() && meta.len() <= 4 * MAX_FILE => {}
+        Ok(entry) if entry.regular && entry.looked.len <= 4 * MAX_FILE => dir
+            .read_bytes(name, 4 * MAX_FILE)
+            .map_err(|_| Why::SettingsUnreadable)?,
         _ => return Err(Why::SettingsUnreadable),
-    }
-    let bytes = fs::read(file).map_err(|_| Why::SettingsUnreadable)?;
+    };
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|_| Why::SettingsUnreadable)
-}
-
-/// Write a file whole: beside its place, then moved in.
-fn write_file(file: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    let dir = file.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(dir)?;
-    let name = file
-        .file_name()
-        .ok_or(std::io::ErrorKind::InvalidInput)?
-        .to_string_lossy();
-    let tmp = dir.join(format!(".{name}.nucleated-{}.tmp", std::process::id()));
-    let written = (|| {
-        let mut out = fs::File::create(&tmp)?;
-        out.write_all(bytes)?;
-        #[cfg(unix)]
-        out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
-        #[cfg(not(unix))]
-        let _ = mode;
-        out.sync_all()?;
-        fs::rename(&tmp, file)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
 }
 
 /// Held while a sync works, so the daemon's pass and a sync run by hand
@@ -809,6 +918,7 @@ impl<'a> Run<'a> {
         layout: &Layout,
         environment: &Environment,
         config_dir: &Path,
+        dir: &Path,
         kept: &Kept,
         commit: &str,
     ) -> Result<Prepared, Why> {
@@ -835,16 +945,14 @@ impl<'a> Run<'a> {
             }
         }
         let plan = self.plan(layout, environment, commit)?;
-        if !config_dir.is_dir() {
-            return Err(Why::NoConfigDir);
-        }
+        let folder = Folder::open(config_dir)?;
 
         let mut changes = Vec::new();
         let mut right = BTreeMap::new();
-        let mut unsure: Vec<(&String, PathBuf, Stat)> = Vec::new();
+        let mut unsure: Vec<(&String, Stat)> = Vec::new();
         for (path, planned) in &plan.files {
-            let file = destination(config_dir, path)?;
-            match stat(&file) {
+            folder.check(path)?;
+            match folder.stat(path) {
                 None => changes.push(Change {
                     path: path.clone(),
                     kind: Kind::Add,
@@ -858,13 +966,15 @@ impl<'a> Run<'a> {
                 {
                     right.insert(path.clone(), now);
                 }
-                Some(now) => unsure.push((path, file, now)),
+                Some(now) => unsure.push((path, now)),
             }
         }
         if !unsure.is_empty() {
-            let files: Vec<PathBuf> = unsure.iter().map(|(_, file, _)| file.clone()).collect();
-            let ids = self.repo.ids_of(&files).ok_or(Why::ReadFailed)?;
-            for ((path, _, now), id) in unsure.into_iter().zip(ids) {
+            let files: Vec<&str> = unsure.iter().map(|(path, _)| path.as_str()).collect();
+            let ids = folder
+                .ids(&self.repo, &dir.join("hashing"), &files)
+                .ok_or(Why::ReadFailed)?;
+            for ((path, now), id) in unsure.into_iter().zip(ids) {
                 let planned = &plan.files[path];
                 if id == planned.id && now.executable == planned.executable {
                     right.insert(path.clone(), now);
@@ -882,7 +992,8 @@ impl<'a> Run<'a> {
             .keys()
             .filter(|path| !plan.files.contains_key(*path))
         {
-            if stat(&destination(config_dir, path)?).is_some() {
+            folder.check(path)?;
+            if folder.stat(path).is_some() {
                 changes.push(Change {
                     path: path.clone(),
                     kind: Kind::Remove,
@@ -892,9 +1003,10 @@ impl<'a> Run<'a> {
         // The settings file is the sync's while the repository has one, and
         // once more after it stops having one, to take the owner's out.
         let settings = if plan.settings.is_some() || kept.settings.is_some() {
-            let file =
-                destination(config_dir, layout.settings).map_err(|_| Why::UnsafeDestination)?;
-            let current = settings_on_disk(&file)?;
+            folder
+                .check(layout.settings)
+                .map_err(|_| Why::UnsafeDestination)?;
+            let current = settings_on_disk(&folder, layout.settings)?;
             let owner = plan.settings.clone().unwrap_or_else(|| json!({}));
             let merged = merge::merged(&merge::Ours::on_this_box(), &owner, current.as_ref());
             let differs = current.as_ref() != Some(&merged);
@@ -914,6 +1026,7 @@ impl<'a> Run<'a> {
         };
         changes.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Prepared {
+            folder,
             plan,
             changes,
             right,
@@ -927,13 +1040,13 @@ impl<'a> Run<'a> {
     fn write(
         &self,
         layout: &Layout,
-        config_dir: &Path,
         dir: &Path,
         kept: &mut Kept,
         commit: &str,
         prepared: Prepared,
     ) -> Result<(), Why> {
         let Prepared {
+            folder,
             plan,
             changes,
             right,
@@ -962,13 +1075,13 @@ impl<'a> Run<'a> {
             let copy = dir.join("replaced");
             let _ = fs::remove_dir_all(&copy);
             for change in &replaced {
-                let to = copy.join(&change.path);
-                let made = to
-                    .parent()
-                    .is_some_and(|parent| paths::create_private_dir(parent).is_ok());
-                if !made || fs::copy(config_dir.join(&change.path), &to).is_err() {
-                    return Err(Why::WriteFailed);
-                }
+                // Read as any file in the config folder is: a link or a
+                // pipe in its place is not followed, and is no copy.
+                let bytes = folder
+                    .read(&change.path, 4 * MAX_FILE)
+                    .ok_or(Why::WriteFailed)?;
+                paths::write_private(&copy.join(&change.path), &bytes)
+                    .map_err(|_| Why::WriteFailed)?;
             }
         }
 
@@ -982,31 +1095,19 @@ impl<'a> Run<'a> {
             files.insert(path.clone(), known(path, *now));
         }
         for (change, bytes) in &contents {
-            let file = destination(config_dir, &change.path)?;
             let mode = if plan.files[&change.path].executable {
                 0o755
             } else {
                 0o644
             };
-            write_file(&file, bytes, mode).map_err(|_| Why::WriteFailed)?;
-            let now = stat(&file).ok_or(Why::WriteFailed)?;
+            folder.write(&change.path, bytes, mode)?;
+            let now = folder.stat(&change.path).ok_or(Why::WriteFailed)?;
             files.insert(change.path.clone(), known(&change.path, now));
         }
         for change in changes.iter().filter(|change| change.kind == Kind::Remove) {
-            let file = destination(config_dir, &change.path)?;
-            fs::remove_file(&file).map_err(|_| Why::WriteFailed)?;
             // A skill's folder that is left empty goes too; the folder of
             // skills itself stays.
-            let mut folder = file.parent();
-            let skills = config_dir.join(layout.skills);
-            while let Some(empty) =
-                folder.filter(|folder| folder.starts_with(&skills) && *folder != skills)
-            {
-                if fs::remove_dir(empty).is_err() {
-                    break;
-                }
-                folder = empty.parent();
-            }
+            folder.remove(&change.path, layout.skills)?;
         }
 
         // The settings file last: it is what turns the rest on.
@@ -1018,19 +1119,23 @@ impl<'a> Run<'a> {
                 let _ = fs::remove_file(&owners);
             }
         }
-        let file = config_dir.join(layout.settings);
         if let Some((merged, true)) = &settings {
             // A file that is already there keeps who may read it.
-            let mode = paths::mode(&file).unwrap_or(0o600);
-            write_file(&file, merge::text(merged).as_bytes(), mode)
-                .map_err(|_| Why::WriteFailed)?;
+            let mode = folder
+                .parent(layout.settings, false)
+                .ok()
+                .flatten()
+                .and_then(|(dir, name)| dir.look(name).ok())
+                .filter(|entry| entry.regular)
+                .map_or(0o600, |entry| entry.mode & 0o777);
+            folder.write(layout.settings, merge::text(merged).as_bytes(), mode)?;
         }
 
         kept.commit = Some(commit.to_string());
         kept.applied_at_ms = Some(self.now_ms);
         kept.files = files;
         kept.settings = plan.settings.as_ref().map(|_| SettingsKept {
-            stat: stat(&file),
+            stat: folder.stat(layout.settings),
             modified: false,
         });
         kept.stuck = None;
@@ -1052,21 +1157,22 @@ impl<'a> Run<'a> {
         kept: &mut Kept,
     ) -> (bool, bool) {
         let (mut modified, mut changed) = (false, false);
-        let mut moved: Vec<(String, PathBuf, Stat)> = Vec::new();
+        let folder = Folder::open(config_dir).ok();
+        let stat = |path: &str| folder.as_ref().and_then(|folder| folder.stat(path));
+        let mut moved: Vec<(String, Stat)> = Vec::new();
         for (path, written) in &kept.files {
-            let file = destination(config_dir, path).ok();
-            match file.as_deref().and_then(stat) {
+            match stat(path) {
                 None => modified = true,
                 Some(now) if now == written.stat => {}
                 Some(now) if Some(now) == written.dirty => modified = true,
-                Some(now) => moved.push((path.clone(), file.unwrap_or_default(), now)),
+                Some(now) => moved.push((path.clone(), now)),
             }
         }
-        if !moved.is_empty() {
-            let files: Vec<PathBuf> = moved.iter().map(|(_, file, _)| file.clone()).collect();
-            match self.repo.ids_of(&files) {
+        if let (false, Some(folder)) = (moved.is_empty(), &folder) {
+            let files: Vec<&str> = moved.iter().map(|(path, _)| path.as_str()).collect();
+            match folder.ids(&self.repo, &dir.join("hashing"), &files) {
                 Some(ids) => {
-                    for ((path, _, now), id) in moved.into_iter().zip(ids) {
+                    for ((path, now), id) in moved.into_iter().zip(ids) {
                         let Some(written) = kept.files.get_mut(&path) else {
                             continue;
                         };
@@ -1085,17 +1191,17 @@ impl<'a> Run<'a> {
             }
         }
         if let Some(settings) = &mut kept.settings {
-            let file = destination(config_dir, layout.settings).ok();
-            let now = file.as_deref().and_then(stat);
+            let now = stat(layout.settings);
             if now.is_none() || now != settings.stat {
                 // By meaning, not by bytes: the agent rewrites this file
                 // itself, and so does whoever registers the hooks.
                 let owner: Option<Value> = fs::read(dir.join("owner-settings.json"))
                     .ok()
                     .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-                let current = file
+                let current = folder
+                    .as_ref()
                     .filter(|_| now.is_some())
-                    .and_then(|file| settings_on_disk(&file).ok().flatten());
+                    .and_then(|folder| settings_on_disk(folder, layout.settings).ok().flatten());
                 let differs = match (owner, current) {
                     (Some(owner), Some(current)) => {
                         !merge::same_but_for_owned(&merge::Ours::on_this_box(), &owner, &current)
@@ -1221,7 +1327,7 @@ impl<'a> Run<'a> {
                 return Outcome::stopped(Why::HandChange);
             }
         }
-        let prepared = match self.prepare(layout, environment, config_dir, kept, &tip) {
+        let prepared = match self.prepare(layout, environment, config_dir, dir, kept, &tip) {
             Ok(prepared) => prepared,
             Err(why) => return self.stuck(kept, dir, &tip, why),
         };
@@ -1255,7 +1361,7 @@ impl<'a> Run<'a> {
             }
             Mode::Now | Mode::Scheduled => {}
         }
-        match self.write(layout, config_dir, dir, kept, &tip, prepared) {
+        match self.write(layout, dir, kept, &tip, prepared) {
             Ok(()) => Outcome::fine("applied", changes, true),
             Err(why) => self.stuck(kept, dir, &tip, why),
         }
@@ -1388,4 +1494,92 @@ pub fn run_now(
         json!({ "dry_run": dry_run, "signatures": signatures, "environments": reports }),
         ok,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Folder, Why};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn fifo(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn nothing_in_a_config_folder_is_read_or_written_through_a_link_or_waited_on() {
+        let config = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("CLAUDE.md"), "theirs").unwrap();
+        fs::create_dir_all(elsewhere.path().join("review")).unwrap();
+        fs::write(elsewhere.path().join("review/SKILL.md"), "theirs").unwrap();
+        let folder = Folder::open(config.path()).unwrap();
+
+        // A file that is a link: not read, and replaced as an entry when
+        // written, never written through.
+        symlink(
+            elsewhere.path().join("CLAUDE.md"),
+            config.path().join("CLAUDE.md"),
+        )
+        .unwrap();
+        assert_eq!(folder.read("CLAUDE.md", 64), None);
+        assert_eq!(folder.stat("CLAUDE.md"), None);
+        assert_eq!(folder.check("CLAUDE.md"), Err(Why::UnsafeDestination));
+        folder.write("CLAUDE.md", b"ours", 0o644).unwrap();
+        assert_eq!(
+            fs::read_to_string(elsewhere.path().join("CLAUDE.md")).unwrap(),
+            "theirs"
+        );
+        assert_eq!(folder.read("CLAUDE.md", 64).unwrap(), b"ours");
+
+        // A folder on the way that is a link: refused to look, to write
+        // and to remove.
+        symlink(elsewhere.path(), config.path().join("skills")).unwrap();
+        assert_eq!(folder.read("skills/review/SKILL.md", 64), None);
+        assert_eq!(
+            folder.check("skills/review/SKILL.md"),
+            Err(Why::UnsafeDestination)
+        );
+        assert!(folder
+            .write("skills/review/SKILL.md", b"ours", 0o644)
+            .is_err());
+        assert!(folder.remove("skills/review/SKILL.md", "skills").is_err());
+        assert_eq!(
+            fs::read_to_string(elsewhere.path().join("review/SKILL.md")).unwrap(),
+            "theirs"
+        );
+
+        // A pipe is not opened, so nothing waits on a writer.
+        fifo(&config.path().join("pipe.md"));
+        let started = Instant::now();
+        assert_eq!(folder.read("pipe.md", 64), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_file_is_written_with_its_mode_and_its_empty_folders_go_with_it() {
+        let config = tempfile::tempdir().unwrap();
+        let folder = Folder::open(config.path()).unwrap();
+        folder
+            .write("skills/review/scripts/run.sh", b"#!/bin/sh\n", 0o755)
+            .unwrap();
+        assert!(
+            folder
+                .stat("skills/review/scripts/run.sh")
+                .unwrap()
+                .executable
+        );
+        folder.write("skills/review/SKILL.md", b"x", 0o644).unwrap();
+        folder
+            .remove("skills/review/scripts/run.sh", "skills")
+            .unwrap();
+        assert!(!config.path().join("skills/review/scripts").exists());
+        assert!(config.path().join("skills/review/SKILL.md").is_file());
+        folder.remove("skills/review/SKILL.md", "skills").unwrap();
+        assert!(!config.path().join("skills/review").exists());
+        assert!(config.path().join("skills").is_dir());
+    }
 }

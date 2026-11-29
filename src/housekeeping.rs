@@ -132,6 +132,14 @@ pub(crate) fn merges_file(state_dir: &Path) -> PathBuf {
     state_dir.join("merged.json")
 }
 
+/// Sweep each of this machine's nuclei on the host the daemon has not swept
+/// yet ([`repos::nucleus`] sweeps one the first time it is looked at).
+pub(crate) fn adopt_remotes(settings: &Settings) {
+    for environment in one_per_nucleus(settings) {
+        drop(workspace(settings, environment));
+    }
+}
+
 /// Run one job for one environment and report what it did.
 pub fn run_job(
     settings: &Settings,
@@ -170,6 +178,10 @@ pub fn run_job_with(
     if !environment.root.is_dir() {
         bail!("{} is not a folder", environment.root.display());
     }
+    adopt_remotes(settings);
+    // A remote that never answers holds up the next environment's jobs for
+    // no longer than this, however many repositories name it.
+    let _budget = transfer::budget(transfer::JOB_LIMIT);
     // And no job reaches into a driver's folders from a nucleus beside them.
     let nucleus = workspace(settings, environment)
         .leaving_alone(driver::protected_roots(settings))
@@ -980,7 +992,8 @@ pub(crate) fn snapshot_core(git: &git::Git, worktree: &Path, how: &Snapping) -> 
     }
     let commit = wip_commit(git, worktree, &tree, &branch, how.now)?;
     let refspec = format!("{commit}:{reference}");
-    let pushed = transfer::push(git, worktree, &["-q", "--force", "origin", &refspec], None)?;
+    let args = ["-q", "--force", "origin", &refspec];
+    let pushed = transfer::push(git, worktree, &args, Some(transfer::LIMIT))?;
     if !pushed.ok {
         return Ok(Snapped::Failed {
             branch,

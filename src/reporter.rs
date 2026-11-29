@@ -787,7 +787,7 @@ impl Reporter {
         let per_session = PER_SESSION.as_millis() as u64;
         self.reported.retain(|_, at| since(*at) < per_session);
         let store = Store::new(&settings.state_dir);
-        let spool = Spool::new(&settings.spool_dir);
+        let spool = Spool::of_daemon(&settings.state_dir);
         for ask in asks(&settings.state_dir) {
             // A marker dated ahead of the clock was written before the clock
             // moved back. It has waited long enough.

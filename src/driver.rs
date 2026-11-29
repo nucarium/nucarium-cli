@@ -114,6 +114,12 @@ const CLAIMED_KEYS: usize = answer::MAX_SESSIONS;
 /// driver's sessions at once. A claim beyond either limit is not noted: the
 /// claims are the box's own, but a container chooses how many it makes.
 const CLAIMS_PER_KEY: usize = 8;
+/// The most sessions a driver's memory file keeps. A look lists at most
+/// [`answer::MAX_SESSIONS`]; looks cut short that each list new ones would
+/// otherwise grow the file for ever. Past this, the sessions longest without
+/// news and not in the latest look are forgotten, each ended first if it was
+/// ever reported.
+pub const MAX_REMEMBERED: usize = 4 * answer::MAX_SESSIONS;
 
 /// What a driver's agent is doing, in the daemon's words. An adapter maps
 /// its driver's documented state words to these and says nothing for a word
@@ -576,7 +582,9 @@ pub fn memory_file(state_dir: &Path, environment: &str) -> PathBuf {
 /// What the last look at an environment's driver left, or nothing when
 /// there has been none. One small file: the heartbeat reads it.
 pub fn read_memory(state_dir: &Path, environment: &str) -> Option<Memory> {
-    let text = fs::read_to_string(memory_file(state_dir, environment)).ok()?;
+    // Far more than [`MAX_REMEMBERED`] sessions take; a file past it is no
+    // memory this program wrote.
+    let text = paths::read_plain(&memory_file(state_dir, environment), 4 * 1024 * 1024).ok()?;
     let mut memory: Memory = serde_json::from_str(&text).ok()?;
     // The file is the box's own, and something else may have written to it.
     memory.sessions.retain(|id, _| valid_session_id(id));
@@ -1038,7 +1046,7 @@ pub fn apply(
         .collect();
     memory.uncounted_worktrees = look.uncounted_worktrees;
 
-    let spool = Spool::new(&settings.spool_dir);
+    let spool = Spool::of_daemon(&settings.state_dir);
     // A spool nobody is emptying is not allowed to fill the disk. What was
     // seen is seen again at the next look.
     if spool.holds_at_least(settings.spool_max_events.saturating_mul(2)) {
@@ -1269,6 +1277,28 @@ pub fn apply(
             }
         }
     }
+    // However many looks cut short each list new sessions, the memory keeps
+    // no more than its cap: those longest without news, and not in this
+    // look, go first, and one that was reported is ended as it goes.
+    let over = memory.sessions.len().saturating_sub(MAX_REMEMBERED);
+    if over > 0 {
+        let mut oldest: Vec<(u64, String)> = memory
+            .sessions
+            .iter()
+            .filter(|(id, _)| !seen.contains(*id))
+            .map(|(id, known)| (known.beat_ms, id.clone()))
+            .collect();
+        oldest.sort();
+        for (_, id) in oldest.into_iter().take(over) {
+            if memory
+                .sessions
+                .remove(&id)
+                .is_some_and(|known| !known.silent)
+            {
+                emit(&Seen::bare(&id), &[EventType::SessionEnd], &mut written);
+            }
+        }
+    }
     memory.unheard = unheard;
     memory.baseline = true;
     written as usize
@@ -1284,6 +1314,31 @@ pub(crate) struct Call<'a> {
     pub more: &'a [String],
     pub limits: (Duration, Duration),
     pub max: u64,
+}
+
+/// The program `name` as `PATH` finds it, from folders only root or this
+/// user can change: a folder, or a program in it, that anyone else could
+/// write is passed over, as is a folder named by a relative path. Nothing
+/// when no such folder holds it.
+pub fn trusted_program(name: &str) -> Option<PathBuf> {
+    trusted_program_in(name, &std::env::var_os("PATH")?)
+}
+
+fn trusted_program_in(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` cannot fail and touches no memory.
+    let me = unsafe { libc::geteuid() };
+    let trusted = |meta: &fs::Metadata| {
+        (meta.uid() == me || meta.uid() == 0) && settings::only_its_owner_writes(meta)
+    };
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && trusted(&meta)))
+        .map(|dir| dir.join(name))
+        .find(|program| {
+            fs::metadata(program)
+                .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0 && trusted(&meta))
+        })
 }
 
 /// How the host has a look taken: the box's own `nucleated`, and `podman`.
@@ -1310,7 +1365,7 @@ impl Runner {
         };
         Some(Runner {
             program,
-            podman: PathBuf::from("podman"),
+            podman: trusted_program("podman").unwrap_or_else(|| PathBuf::from("/usr/bin/podman")),
         })
     }
 
@@ -1615,6 +1670,37 @@ mod tests {
     use crate::sessions;
     use std::time::UNIX_EPOCH;
 
+    #[test]
+    fn a_program_is_found_only_in_a_folder_no_one_else_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str, mode: u32| {
+            let folder = dir.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("podman");
+            fs::write(&program, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+            folder
+        };
+        let open = folder("open", 0o777);
+        let shared = folder("shared", 0o1777);
+        let loose = folder("loose", 0o755);
+        fs::set_permissions(loose.join("podman"), fs::Permissions::from_mode(0o757)).unwrap();
+        let own = folder("own", 0o755);
+        let path = |folders: &[&Path]| std::env::join_paths(folders).unwrap();
+        let relative = Path::new("own");
+        assert_eq!(
+            trusted_program_in("podman", &path(&[relative, &open, &shared, &loose, &own])),
+            Some(own.join("podman"))
+        );
+        assert_eq!(
+            trusted_program_in("podman", &path(&[&open, &shared, &loose])),
+            None
+        );
+        assert_eq!(trusted_program_in("podman", &path(&[])), None);
+    }
+
     /// A box with one driver environment, `t3`, and one agent environment,
     /// `client-a`, every path inside the test's own folder.
     fn rig() -> (tempfile::TempDir, Settings) {
@@ -1699,7 +1785,7 @@ mod tests {
     ) -> Vec<(String, String)> {
         let environment = settings.environment("t3").unwrap();
         applied(settings, environment, memory, result, now);
-        let spool = Spool::new(&settings.spool_dir);
+        let spool = Spool::of_daemon(&settings.state_dir);
         spool
             .pending()
             .into_iter()
@@ -1832,7 +1918,7 @@ mod tests {
         );
         // Applied as the daemon applies them: oldest id first, and an event
         // with an id no newer than the last changes nothing.
-        let spool = Spool::new(&settings.spool_dir);
+        let spool = Spool::of_daemon(&settings.state_dir);
         let mut session = None;
         for id in spool.pending() {
             let applied = sessions::apply(session, &spool.read(&id).unwrap()).unwrap();
@@ -1861,7 +1947,7 @@ mod tests {
             list(vec![limited(Phase::Failed)]),
             at(0),
         );
-        let spool = Spool::new(&settings.spool_dir);
+        let spool = Spool::of_daemon(&settings.state_dir);
         let records: Vec<_> = spool
             .pending()
             .iter()
@@ -2730,6 +2816,40 @@ mod tests {
     }
 
     #[test]
+    fn looks_cut_short_with_new_ids_each_time_never_grow_the_memory_past_its_cap() {
+        let (_dir, settings) = rig();
+        let environment = settings.environment("t3").unwrap();
+        let mut memory = Memory::new("t3code");
+        let rounds = MAX_REMEMBERED / answer::MAX_SESSIONS + 2;
+        for round in 0..rounds {
+            // Idle and before the driver's first good look, so nothing is
+            // written and the test stays quick; the last look is a live one.
+            let last = round + 1 == rounds;
+            memory.baseline = last && memory.baseline;
+            let phase = if last { Phase::Working } else { Phase::Idle };
+            let sessions = (0..answer::MAX_SESSIONS)
+                .map(|n| seen(&format!("r{round}-{n}"), phase))
+                .collect();
+            let look = Ok(Look {
+                sessions,
+                complete: false,
+                ..Look::default()
+            });
+            applied(&settings, environment, &mut memory, look, at(round as u64));
+            let _ = fs::remove_dir_all(Spool::of_daemon(&settings.state_dir).dir());
+            assert!(
+                memory.sessions.len() <= MAX_REMEMBERED,
+                "{}",
+                memory.sessions.len()
+            );
+        }
+        assert_eq!(memory.sessions.len(), MAX_REMEMBERED);
+        // What the last look listed is all still known.
+        let last = MAX_REMEMBERED / answer::MAX_SESSIONS + 1;
+        assert!(memory.sessions.contains_key(&format!("r{last}-0")));
+    }
+
+    #[test]
     fn a_driver_holds_claims_on_no_more_sessions_than_a_look_reports() {
         let (_dir, settings) = rig();
         let state = &settings.state_dir;
@@ -2997,9 +3117,10 @@ mod tests {
         let (_dir, mut settings) = rig();
         settings.spool_max_events = 1;
         let mut memory = Memory::new("t3code");
-        fs::create_dir_all(&settings.spool_dir).unwrap();
+        let spool = Spool::of_daemon(&settings.state_dir);
+        fs::create_dir_all(spool.dir()).unwrap();
         for name in ["a.json", "b.json"] {
-            fs::write(settings.spool_dir.join(name), "{}").unwrap();
+            fs::write(spool.dir().join(name), "{}").unwrap();
         }
         let environment = settings.environment("t3").unwrap();
         let wrote = applied(

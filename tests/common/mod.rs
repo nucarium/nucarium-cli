@@ -871,7 +871,22 @@ impl Rig {
 
     /// The events waiting in the spool, oldest first.
     pub fn spooled(&self) -> Vec<serde_json::Value> {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(self.spool_dir())
+        Self::records_in(&self.spool_dir())
+    }
+
+    /// The records waiting in the daemon's own spool folder, oldest first:
+    /// what it writes of its drivers' looks and of what sessions left.
+    pub fn spooled_by_daemon(&self) -> Vec<serde_json::Value> {
+        Self::records_in(&self.daemon_spool())
+    }
+
+    /// The daemon's own spool folder.
+    pub fn daemon_spool(&self) -> PathBuf {
+        self.home.state_dir().join("spools").join(".daemon")
+    }
+
+    fn records_in(dir: &Path) -> Vec<serde_json::Value> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|entries| entries.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
         files.retain(|path| path.extension().is_some_and(|ext| ext == "json"));
@@ -892,10 +907,7 @@ impl Rig {
 /// process that asked: this machine is every container. Anything else fails
 /// as podman does with a command it cannot run.
 pub fn stand_in_podman(home: &Home) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = home.dir.join("stand-ins");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("podman");
+    let path = home.dir.join("stand-ins").join("podman");
     let script = format!(
         "#!/bin/sh\n\
          echo \"$*\" >> '{calls}'\n\
@@ -913,17 +925,44 @@ pub fn stand_in_podman(home: &Home) -> PathBuf {
         containers = home.dir.join("containers").display(),
         inside = home.config_file().with_file_name("inside.toml").display(),
     );
-    // Written once, and again only when it changes: a program being
-    // written, or moved into place, cannot be started at that moment, and
-    // a look given up on may be starting it on a thread of its own.
+    // Written once, and again only when it changes: a look given up on may
+    // be starting it on a thread of its own.
     if std::fs::read_to_string(&path).is_ok_and(|have| have == script) {
         return path;
     }
-    let fresh = path.with_extension("new");
-    std::fs::write(&fresh, script).unwrap();
-    std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(&fresh, &path).unwrap();
+    install_program(&path, &script);
     path
+}
+
+/// Put a program at `path`, there to be started at once from any thread.
+///
+/// Linux will not start a program that any process holds open for writing
+/// (`ETXTBSY`), and a child that another thread starts holds a copy of
+/// every descriptor this process has open, until it runs its own program.
+/// A program this process writes, beside its place or not, can be held
+/// open so by a child of another test at the moment it is first started.
+/// So a process of its own writes it, whose descriptors no other child
+/// gets, and it is moved into place written whole.
+pub fn install_program(path: &Path, contents: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let fresh = path.with_extension("new");
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\"", "sh"])
+        .arg(&fresh)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+    std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&fresh, path).unwrap();
 }
 
 /// One look at `environment`'s driver, as the daemon takes it: the box's own

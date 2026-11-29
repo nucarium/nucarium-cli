@@ -431,8 +431,45 @@ fn refused_words(refused: &Value) -> String {
     format!("  git refused: {}", named.join(", "))
 }
 
+/// Every string in a view as it may reach a terminal: no control character
+/// of any kind, a line break included, and no character that turns text
+/// around. What Watch, git, a driver or a file wrote can then neither move
+/// the cursor, change a colour, set a window's title, nor pass itself off as
+/// another line or another word.
+fn plain(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(
+            text.chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}')
+                        && !('\u{202a}'..='\u{202e}').contains(c)
+                        && !('\u{2066}'..='\u{2069}').contains(c)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(plain).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        plain(&Value::String(key.clone()))
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        plain(value),
+                    )
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// The view as text, for a person at the box.
 pub fn render(view: &Value) -> String {
+    let view = &plain(view);
     let now_ms = view["now_ms"].as_u64().unwrap_or(0);
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let mut out = String::new();
@@ -470,7 +507,8 @@ pub fn render(view: &Value) -> String {
             "Watch: the token is no longer accepted. Run nucleate login.".to_string()
         }
         (_, Some("insecure")) => {
-            "Watch: the token file is readable by others, so it is not used. Make it 600."
+            "Watch: the token file or login.json is not this user's own file, mode 600, so the \
+             token is not used. Run nucleate login."
                 .to_string()
         }
         (Some("hosted"), _) => {
@@ -717,13 +755,13 @@ pub fn check(settings: &Settings) -> (Value, bool) {
             );
             None
         }
-        Ok(Stored::Insecure { mode }) => {
+        Ok(Stored::Insecure { file, mode }) => {
             add(
                 "token".to_string(),
                 false,
                 format!(
-                    "{} has mode {mode:o}; it must be 600",
-                    settings.token_file.display()
+                    "{} has mode {mode:o}; it must be this user's own file, mode 600",
+                    file.display()
                 ),
             );
             None
@@ -802,7 +840,7 @@ pub fn check(settings: &Settings) -> (Value, bool) {
         );
     }
     if let Some(notify) = &settings.notify {
-        let usable = notifier::usable(notify);
+        let usable = notifier::usable(notify, &settings.credential_files());
         add(
             "notifier".to_string(),
             usable.is_ok(),
@@ -822,26 +860,30 @@ pub fn check(settings: &Settings) -> (Value, bool) {
             .unwrap_or_else(|| settings.login_api_url(None));
         // Sent as the daemon sends it: first what every Watch takes, and
         // then, in full, whatever more this Watch answers that it takes.
-        let sent = Client::new(&api_url, Timings::default().http_timeout)
-            .map_err(|error| format!("{error:#}"))
-            .and_then(|client| {
-                let send = |body: &Heartbeat| {
-                    client
-                        .heartbeat(&credential.token, body)
-                        .map_err(|failure| failure.to_string())
-                };
-                let plain = beat.only(&Taken::default());
-                let taken = Taken::from_names(&send(&plain)?.accepts);
-                let full = beat.only(&taken);
-                if full != plain {
-                    send(&full)?;
-                }
-                Ok(beat
-                    .ahead()
-                    .difference(&full.ahead())
-                    .copied()
-                    .collect::<Vec<_>>())
-            });
+        let sent = Client::via(
+            &api_url,
+            Timings::default().http_timeout,
+            settings.proxy.as_deref(),
+        )
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|client| {
+            let send = |body: &Heartbeat| {
+                client
+                    .heartbeat(&credential.token, body)
+                    .map_err(|failure| failure.to_string())
+            };
+            let plain = beat.only(&Taken::default());
+            let taken = Taken::from_names(&send(&plain)?.accepts);
+            let full = beat.only(&taken);
+            if full != plain {
+                send(&full)?;
+            }
+            Ok(beat
+                .ahead()
+                .difference(&full.ahead())
+                .copied()
+                .collect::<Vec<_>>())
+        });
         add(
             "heartbeat".to_string(),
             sent.is_ok(),
@@ -1083,5 +1125,38 @@ mod tests {
         clean["environments"][0]["unsaved"]["uncommitted_repos"] = json!(0);
         clean["environments"][0]["unsaved"]["unpushed_commits"] = json!(0);
         assert!(render(&clean).contains("4 restarts  nothing unsaved (counted 4m ago)"));
+    }
+
+    #[test]
+    fn nothing_from_watch_git_or_a_file_reaches_the_terminal_as_a_control() {
+        let now_ms = 1_795_089_603_120u64;
+        let hostile = "evil\u{1b}]0;owned\u{7}\u{1b}[2J\r\nFake line\u{9b}31m\u{202e}txt";
+        let view = json!({
+            "now_ms": now_ms,
+            "machine": { "name": hostile, "disk_used_pct": 1, "load_1m": 0, "uptime_s": 1 },
+            "watch": {
+                "target": "hosted", "token": "ok", "api_url": hostile,
+                "account_name": hostile, "heartbeat_error": hostile,
+            },
+            "daemon": { "running": true },
+            "inbox": [{
+                "kind": "session", "attention": "idle", "environment": hostile,
+                "session_id": hostile, "repos": [hostile], "branch": hostile,
+            }],
+            "environments": [{
+                "name": hostile, "server_alive": true, "root": hostile,
+                "agent_version": hostile, "login_expires_at": hostile,
+                "driver": { "name": hostile, "poll_s": 5, "condition": hostile, "since": hostile },
+                "config": { "commit": hostile, "state": hostile, "detail": hostile },
+                "git_refused": [{ "repo": hostile, "reason": hostile }],
+            }],
+            "housekeeping": { hostile: { "at_s": 1, "summary": hostile } },
+        });
+        let text = render(&view);
+        assert!(text.contains("evil]0;owned[2JFake line31mtxt"), "{text}");
+        for bad in ['\u{1b}', '\u{7}', '\r', '\u{9b}', '\u{202e}'] {
+            assert!(!text.contains(bad), "{bad:?} in {text:?}");
+        }
+        assert!(!text.contains("\nFake line"));
     }
 }

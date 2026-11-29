@@ -31,6 +31,11 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 const MAX_UNREACHABLE_WAIT: Duration = Duration::from_secs(60);
+/// The longest a code is waited on, and the longest between two polls,
+/// whatever the server says: a number too large for the clock would stop
+/// the sign-in.
+const MAX_CODE_LIFE_S: u64 = 3_600;
+const MAX_INTERVAL: Duration = MAX_UNREACHABLE_WAIT;
 
 /// What a command prints on standard output, and how it exits.
 #[derive(Debug)]
@@ -93,12 +98,13 @@ pub fn device_flow(
     ui: &mut dyn Write,
     clock: &dyn Clock,
 ) -> Result<Flow, ApiError> {
-    let authorization = client.device_authorization(machine_name)?;
+    let mut authorization = client.device_authorization(machine_name)?;
+    authorization.expires_in = authorization.expires_in.min(MAX_CODE_LIFE_S);
     let _ = show_code(ui, &authorization);
     let deadline = clock.now() + Duration::from_secs(authorization.expires_in);
     let mut interval = authorization
         .interval
-        .map(Duration::from_secs)
+        .map(|seconds| Duration::from_secs(seconds.min(MAX_INTERVAL.as_secs())))
         .unwrap_or(DEFAULT_INTERVAL)
         .max(Duration::from_secs(1));
     let mut wait = interval;
@@ -125,12 +131,12 @@ pub fn device_flow(
             }
             Ok(TokenPoll::SlowDown) => {
                 last_failure = None;
-                interval += SLOW_DOWN_STEP;
+                interval = (interval + SLOW_DOWN_STEP).min(MAX_INTERVAL);
                 wait = interval;
             }
             Err(ApiError::RateLimited { retry_after }) => {
-                interval += SLOW_DOWN_STEP;
-                wait = interval.max(retry_after.unwrap_or_default());
+                interval = (interval + SLOW_DOWN_STEP).min(MAX_INTERVAL);
+                wait = interval.max(retry_after.unwrap_or_default().min(MAX_INTERVAL));
             }
             Err(failure) if failure.is_transient() => {
                 last_failure = Some(failure);
@@ -346,7 +352,7 @@ pub fn login(options: &LoginOptions, ui: &mut dyn Write, cancel: &AtomicBool) ->
         });
     }
 
-    let client = Client::new(&api_url, HTTP_TIMEOUT)?;
+    let client = Client::via(&api_url, HTTP_TIMEOUT, settings.proxy.as_deref())?;
     let clock = SystemClock { cancel };
     let name = suggested_name(options, &settings);
     let flow = device_flow(&client, name.as_deref(), ui, &clock)
@@ -376,7 +382,7 @@ pub fn login(options: &LoginOptions, ui: &mut dyn Write, cancel: &AtomicBool) ->
             let replaced = previous.as_ref().is_some_and(|old| old.token != grant.token);
             if let Some(old) = previous.filter(|_| replaced) {
                 let old_api = old.login.map(|l| l.api_url).unwrap_or_else(|| api_url.clone());
-                let revoked = Client::new(&old_api, HTTP_TIMEOUT)
+                let revoked = Client::via(&old_api, HTTP_TIMEOUT, settings.proxy.as_deref())
                     .is_ok_and(|client| client.revoke(&old.token).is_ok());
                 if !revoked {
                     let _ = writeln!(
@@ -440,7 +446,7 @@ pub fn logout(ui: &mut dyn Write) -> Result<Output> {
         .as_ref()
         .map(|login| login.api_url.clone())
         .unwrap_or_else(|| settings.login_api_url(None));
-    let revoked = Client::new(&api_url, HTTP_TIMEOUT)
+    let revoked = Client::via(&api_url, HTTP_TIMEOUT, settings.proxy.as_deref())
         .map_err(|error| error.to_string())
         .and_then(|client| client.revoke(&credential.token).map_err(|e| e.to_string()));
     credentials::remove(&token_file)?;
@@ -484,12 +490,12 @@ pub fn whoami(ui: &mut dyn Write) -> Result<Output> {
                 code: EXIT_NOT_LOGGED_IN,
             });
         }
-        Stored::Insecure { mode } => {
+        Stored::Insecure { file, mode } => {
             let _ = writeln!(
                 ui,
-                "{} is readable by others (mode {mode:o}), so it is not used. \
-                 Make it 600, or run nucleate login.",
-                token_file.display()
+                "{} is not this user's own file, mode 600 (it is {mode:o}), so the token is not \
+                 used. Run nucleate login.",
+                file.display()
             );
             return Ok(Output {
                 json: json!({
@@ -505,7 +511,7 @@ pub fn whoami(ui: &mut dyn Write) -> Result<Output> {
         api_url: settings.login_api_url(None),
         ..Login::default()
     });
-    let status = match Client::new(&login.api_url, HTTP_TIMEOUT) {
+    let status = match Client::via(&login.api_url, HTTP_TIMEOUT, settings.proxy.as_deref()) {
         Ok(client) => client.token_status(&credential.token),
         Err(error) => bail!("{error:#}"),
     };

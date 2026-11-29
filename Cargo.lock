@@ -526,6 +526,7 @@ dependencies = [
  "getrandom 0.4.3",
  "glob",
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

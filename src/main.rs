@@ -145,7 +145,15 @@ fn run(cli: Cli) -> Result<u8> {
     if let Some(result) = run_without_workspace(&cli) {
         return result;
     }
-    let workspace = Workspace::new(config::load(cli.root)?);
+    let mut workspace = Workspace::new(config::load(cli.root)?);
+    // Started by a session's agent, not by the person: it learns no remote
+    // from a repo's config, which the agent can write.
+    if matches!(
+        cli.command,
+        Command::Mcp | Command::HookCreate { .. } | Command::HookRemove
+    ) {
+        workspace = workspace.learning_no_remotes();
+    }
     let session = |given: &Option<String>| -> Result<PathBuf> {
         match given {
             Some(value) => workspace.session_dir(value),
@@ -202,6 +210,7 @@ fn run(cli: Cli) -> Result<u8> {
 }
 
 fn main() -> ExitCode {
+    nucleate::bounded::ask_at_the_terminal();
     match run(Cli::parse()) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
