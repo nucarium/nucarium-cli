@@ -887,16 +887,25 @@ fn refresh_signs_in_to_github_with_the_environments_token_file() {
         &rig.upstream.join(".git"),
         "Basic eC1hY2Nlc3MtdG9rZW46Z2hzX2NsaWVudF9hX3Rva2Vu",
     );
-    let bare = rig.bare();
-    git(
-        &bare,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            &format!("{github}/octo/web.git"),
-        ],
+    // A refresh fetches from the address kept for the repo, not from its
+    // config's origin, so the repo is cloned from GitHub's stand-in, signed
+    // in as this environment.
+    fs::remove_dir_all(rig.bare()).unwrap();
+    fs::write(
+        rig.home.gitconfig(),
+        format!(
+            "[credential \"{github}\"]\n\thelper = \"!f() {{ echo username=x-access-token; \
+             echo password=ghs_client_a_token; }}; f\"\n"
+        ),
+    )
+    .unwrap();
+    let cloned = run(
+        rig.nucleate()
+            .args(["clone", &format!("{github}/octo/web.git")]),
+        "",
     );
+    assert!(cloned.status.success(), "{}", stderr(&cloned));
+    let bare = rig.bare();
     let token_file = rig.home.dir.join("client-a-github-token");
     fs::write(&token_file, "ghs_client_a_token\n").unwrap();
     rig.configure_with(
