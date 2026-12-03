@@ -1064,6 +1064,11 @@ fn cleanup_removes_a_finished_session_that_holds_nothing_unsaved() {
     let rig = Rig::new();
     rig.configure("[housekeeping]\ncleanup_min_age = \"0s\"\n");
     let finished = rig.session("finished");
+    // What an agent started at its root left there goes with it.
+    let scaffolding = rig.root.join(".worktrees/finished/.claude");
+    fs::create_dir_all(&scaffolding).unwrap();
+    fs::write(scaffolding.join("settings.local.json"), "{}").unwrap();
+    fs::write(rig.root.join(".worktrees/finished/.mcp.json"), "{}").unwrap();
     let dirty = rig.session("dirty");
     fs::write(dirty.join("unsaved.txt"), "only here\n").unwrap();
     for (event, session) in [("UserPromptSubmit", "s1"), ("SessionEnd", "s1")] {

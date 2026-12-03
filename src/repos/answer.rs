@@ -321,6 +321,10 @@ pub struct Removal {
     /// It holds files outside its repos.
     #[serde(default, skip_serializing_if = "is_false")]
     pub other_files: bool,
+    /// Removed with discard: how many files outside its repos, which had
+    /// no backup, were deleted with it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deleted: u32,
     /// The backups pushed before it was removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backed_up: Vec<Backup>,
@@ -644,6 +648,9 @@ impl Removal {
                 .all(|backup| valid_label(&backup.repo) && commit_id(&backup.tree) && ours(backup))
             && (self.outcome != Outcome::Kept || self.why.is_some())
             && (self.outcome != Outcome::Removed || self.why.is_none())
+            // Only a removal with discard deletes files outside its repos.
+            && self.deleted <= MAX_COUNT
+            && (self.deleted == 0 || (discard.is_some() && self.outcome == Outcome::Removed))
             // Asked only to back up, it removes nothing, and backing up is
             // all it may say it did.
             && match self.outcome {
@@ -983,6 +990,37 @@ mod tests {
         // Trailing words after the document are not part of an answer.
         let text = format!("{} {words}", good());
         assert!(read(&mut text.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn only_a_removal_with_discard_says_it_deleted_files_outside_its_repos() {
+        let folders = ["fix-login".to_string()];
+        let asked = |discard| Asked {
+            op: Op::Remove,
+            folder: None,
+            driver: false,
+            folders: &folders,
+            discard,
+            dry_run: false,
+            backup_only: false,
+        };
+        let answer = |outcome: &str| {
+            json!({
+                "version": VERSION, "op": "remove", "condition": "ok", "complete": true,
+                "removals": [{ "folder": "fix-login", "outcome": outcome, "deleted": 2 }],
+            })
+        };
+        let discarding = asked(Some("wta_abcdefghijk23456"));
+        let taken = checked(&answer("removed"), &discarding).unwrap();
+        assert_eq!(taken.removals[0].deleted, 2);
+        assert_eq!(
+            checked(&answer("removed"), &asked(None)).err(),
+            Some(Condition::BadReply)
+        );
+        assert_eq!(
+            checked(&answer("failed"), &discarding).err(),
+            Some(Condition::BadReply)
+        );
     }
 
     #[test]

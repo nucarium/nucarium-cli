@@ -230,6 +230,42 @@ fn a_file_at_a_sessions_root_keeps_it() {
 }
 
 #[test]
+fn an_agents_scaffolding_at_a_sessions_root_goes_with_it() {
+    let rig = Rig::new();
+    rig.session("parent");
+    let session = session_dir(&rig, "parent");
+    for name in [".claude", ".codex", ".cursor", ".gemini", ".vscode"] {
+        fs::create_dir_all(session.join(name).join("inner")).unwrap();
+        fs::write(session.join(name).join("inner/settings.json"), "{}").unwrap();
+    }
+    fs::write(session.join(".mcp.json"), "{}").unwrap();
+    fs::write(session.join(".DS_Store"), "").unwrap();
+    let out = run(rig.nucleate().args(["remove-session", "parent"]), "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!session.exists());
+}
+
+#[test]
+fn an_agents_scaffolding_that_is_a_link_keeps_the_session() {
+    let rig = Rig::new();
+    rig.session("parent");
+    let session = session_dir(&rig, "parent");
+    let elsewhere = rig.home.dir.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("settings.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, session.join(".claude")).unwrap();
+    let out = run(rig.nucleate().args(["remove-session", "parent"]), "");
+    assert!(!out.status.success(), "the session was removed");
+    assert!(
+        stderr(&out).contains("it holds other files: .claude"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(session.join(".claude").is_symlink());
+    assert!(elsewhere.join("settings.json").is_file());
+}
+
+#[test]
 fn a_worktree_added_at_a_sessions_root_keeps_it() {
     let rig = Rig::new();
     rig.session("parent");
