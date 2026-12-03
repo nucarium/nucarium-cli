@@ -1192,6 +1192,55 @@ fn a_create_hook_stopped_part_way_leaves_nothing_in_the_way_of_the_next() {
 }
 
 #[test]
+fn a_session_that_comes_back_is_given_the_folder_it_had() {
+    let f = Fixture::new();
+    let session = f.session_with_demo("bridge-cse_01");
+    fs::write(session.join("demo").join("scratch.txt"), "wip\n").unwrap();
+    let payload = format!(r#"{{"name":"bridge-cse_01","cwd":"{}"}}"#, f.root.display());
+    let out = f.with_stdin(&f.root, &["hook-create"], &payload);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let given = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(
+        fs::canonicalize(given).unwrap(),
+        fs::canonicalize(&session).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(session.join("demo").join("scratch.txt")).unwrap(),
+        "wip\n"
+    );
+}
+
+#[test]
+fn the_create_hook_gives_no_folder_that_is_not_a_session() {
+    let f = Fixture::new();
+    let folder = f.root.join(".worktrees").join("bridge-cse_02");
+    fs::create_dir_all(&folder).unwrap();
+    let payload = format!(r#"{{"name":"bridge-cse_02","cwd":"{}"}}"#, f.root.display());
+    let out = f.with_stdin(&f.root, &["hook-create"], &payload);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn the_remove_hook_keeps_a_saved_session_while_its_server_stops() {
+    let f = Fixture::new();
+    let session = f.session_with_demo("s1");
+    let payload = format!(r#"{{"worktree_path":"{}"}}"#, session.display());
+    let kept = f.with_stdin(&f.root, &["keep-sessions"], "");
+    assert!(
+        kept.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kept.stderr)
+    );
+    let out = f.with_stdin(&f.root, &["hook-remove"], &payload);
+    assert!(out.status.success());
+    assert!(session.join("demo").is_dir());
+}
+
+#[test]
 fn the_remove_hook_leaves_a_session_with_unsaved_work() {
     let f = Fixture::new();
     let session = f.session_with_demo("s1");

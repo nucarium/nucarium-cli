@@ -274,6 +274,14 @@ Run the Remote Control server in the workspace root with
 
 `nucleate hook-create demo` starts every session with `demo` already added.
 
+When the Remote Control server stops, Claude Code asks for the folder of every
+session it was serving to be removed, though the sessions come back when it
+starts again. Run `nucleate keep-sessions` just before stopping it: for three
+minutes `hook-remove` leaves every session's folder where it is, and a session
+that comes back is given the folder it had, with its repos, branches and
+unsaved work. Start the server without `--no-create-session-in-dir`: with it,
+Claude Code archives the sessions when the server stops.
+
 Register the MCP server for the user, not the folder, because a session's own
 folder is `.worktrees/<session>/` and project-level MCP configuration there
 would not be found:

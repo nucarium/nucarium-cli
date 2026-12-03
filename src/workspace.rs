@@ -58,6 +58,12 @@ pub const SCAFFOLDING: &[&str] = &[
     ".mcp.json",
     ".DS_Store",
 ];
+/// Beside the sessions, while their folders are kept: when that ends, in
+/// seconds since 1970 (see [`Workspace::keep_sessions`]).
+const KEEP: &str = ".keep-sessions";
+/// How long [`Workspace::keep_sessions`] keeps them: longer than an agent
+/// server takes to stop.
+const KEEP_FOR: u64 = 180;
 /// A repository's list of the seed files it wants, which it commits.
 const WORKTREE_INCLUDE: &str = ".worktreeinclude";
 /// The most of a `.worktreeinclude` that is read: a list of patterns.
@@ -368,6 +374,21 @@ fn count(text: &str) -> Result<u32> {
     text.trim()
         .parse()
         .with_context(|| format!("git printed {text:?} where a count belongs"))
+}
+
+/// Seconds since 1970.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Whether the time in [`KEEP`] is still to come, and no later than it could be.
+fn still_kept(until: &str, now: u64) -> bool {
+    until
+        .trim()
+        .parse::<u64>()
+        .is_ok_and(|until| until > now && until <= now.saturating_add(KEEP_FOR))
 }
 
 fn valid_name(value: &str) -> bool {
@@ -2453,7 +2474,32 @@ impl Workspace {
             )?;
             return Ok(target);
         }
+        // A session that comes back after its agent server restarted is
+        // given the folder it had, with everything in it.
+        let session = self.sessions_dir.join(name);
+        if self.open_session(&session).is_ok() {
+            return Ok(session);
+        }
         self.create_session(name, defaults)
+    }
+
+    /// Keep every session's folder for the next few minutes, whatever
+    /// `WorktreeRemove` asks. Claude Code removes the folder of each session
+    /// an agent server was serving when the server stops, though the session
+    /// comes back when it starts again.
+    pub fn keep_sessions(&self) -> Result<()> {
+        paths::Dir::open(&self.sessions_dir, false)
+            .and_then(|held| held.replace(KEEP, format!("{}\n", now() + KEEP_FOR).as_bytes()))
+            .with_context(|| format!("writing {}", self.sessions_dir.join(KEEP).display()))
+    }
+
+    /// Whether [`Workspace::keep_sessions`] was asked for and still holds.
+    /// Sessions can write the file, so a time further off than it ever
+    /// writes counts for nothing.
+    fn keeping_sessions(&self) -> bool {
+        paths::Dir::open(&self.sessions_dir, false)
+            .and_then(|held| held.read_plain(KEEP, 64))
+            .is_ok_and(|until| still_kept(&until, now()))
     }
 
     /// `WorktreeRemove`: remove the folder, or fail and leave it if it holds unsaved work.
@@ -2469,6 +2515,13 @@ impl Workspace {
         // made, under `.worktrees/`. Any other is somebody else's.
         if let Some(why) = self.left_alone_because(&path) {
             bail!("refusing to remove {}: {why}", path.display());
+        }
+        if self.keeping_sessions() {
+            eprintln!(
+                "nucleate: keeping {}: its agent server is stopping",
+                path.display()
+            );
+            return Ok(());
         }
         if path.join(MANIFEST).is_file() {
             self.remove_session(&path)?;
@@ -3142,6 +3195,17 @@ mod tests {
 
         let listed = git_ok(&[&in_bare, "worktree", "list", "--porcelain"]);
         assert!(listed.contains(theirs.to_str().unwrap()), "{listed}");
+    }
+
+    #[test]
+    fn sessions_are_kept_for_a_few_minutes_and_no_longer() {
+        assert!(super::still_kept("1100\n", 1000));
+        assert!(!super::still_kept("1000\n", 1000));
+        assert!(!super::still_kept("900\n", 1000));
+        // Further off than it is ever written: a session wrote it.
+        assert!(!super::still_kept("999999999999\n", 1000));
+        assert!(!super::still_kept("", 1000));
+        assert!(!super::still_kept("soon", 1000));
     }
 
     #[test]
