@@ -272,6 +272,15 @@ fn checked(result: libc::c_int) -> std::io::Result<libc::c_int> {
     }
 }
 
+impl Drop for Dir {
+    fn drop(&mut self) {
+        // A lock is let go by name, not only by closing: a program another
+        // thread is starting at this moment holds a copy of the descriptor
+        // for an instant, and the lock would outlive this folder with it.
+        let _ = self.unlock();
+    }
+}
+
 impl Dir {
     /// Open a folder. Without `follow`, a link in its place is refused. Only
     /// the last part of the path is the folder's own; the folders above it
@@ -935,6 +944,19 @@ mod tests {
             .unwrap()
             .lock(false, false)
             .unwrap());
+    }
+
+    #[test]
+    fn a_locked_folder_let_go_is_free_while_a_program_being_started_holds_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Dir::open(dir.path(), false).unwrap();
+        let second = Dir::open(dir.path(), false).unwrap();
+        assert!(first.lock(true, false).unwrap());
+        // What a child holds between being started and running its program.
+        let copy = first.0.try_clone().unwrap();
+        drop(first);
+        assert!(second.lock(true, false).unwrap());
+        drop(copy);
     }
 
     #[test]
