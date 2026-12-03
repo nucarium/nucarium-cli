@@ -76,9 +76,19 @@ pub fn run(asked: &Asked) {
         std::process::exit(0);
     });
     std::panic::set_hook(Box::new(|_| {}));
+    say(&heard(asked));
+}
+
+/// What one look found. Once its time is up that is nothing, whatever it
+/// made of the programs stopped under it: a driver that was stopped has not
+/// failed.
+fn heard(asked: &Asked) -> Answer {
     let answer = std::panic::catch_unwind(|| one(asked))
         .unwrap_or_else(|_| Answer::nothing("", Condition::BadReply));
-    say(&answer);
+    if bounded::stopped() {
+        return Answer::nothing("", Condition::Timeout);
+    }
+    answer
 }
 
 fn one(asked: &Asked) -> Answer {
@@ -148,6 +158,76 @@ mod tests {
         assert_eq!(other.driver, "orca");
         assert_eq!(other.good_at_ms, None);
         assert_eq!(previous("orca", Some("not json")).driver, "orca");
+    }
+
+    /// The test below, in a process of its own: stopping everything stops
+    /// every child of the process, and other tests run their own beside it.
+    #[test]
+    fn stand_in_for_a_look_whose_time_is_up() {
+        let Some(started) = std::env::var_os("NUCLEATE_TEST_LOOK_STARTED") else {
+            return;
+        };
+        let look = std::thread::spawn(|| {
+            heard(&Asked {
+                env: Some("orca"),
+                within_ms: None,
+                now_ms: None,
+                previous: None,
+                names: false,
+            })
+        });
+        while !std::path::Path::new(&started).exists() {
+            assert!(!look.is_finished(), "{:?}", look.join());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        bounded::stop_all();
+        assert_eq!(look.join().unwrap().condition, Condition::Timeout);
+    }
+
+    #[test]
+    fn a_driver_stopped_because_the_time_is_up_is_late_and_has_not_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(
+            path("config.toml"),
+            format!(
+                "[[environment]]\nname = \"orca\"\nroot = \"{}\"\ndriver = \"orca\"\n\
+                 check = \"true\"\ndriver_cli = \"{}\"\n",
+                dir.path().display(),
+                path("orca").display(),
+            ),
+        )
+        .unwrap();
+        // Written by a process of its own: see `install_program` in
+        // tests/common.
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(path("orca"))
+            .arg(format!(
+                "#!/bin/sh\n: > '{}'\nexec sleep 30\n",
+                path("started").display()
+            ))
+            .status()
+            .unwrap();
+        assert!(written.success());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "driver::inside::tests::stand_in_for_a_look_whose_time_is_up",
+            ])
+            .env("NUCLEATED_CONFIG", path("config.toml"))
+            .env("NUCLEATE_TEST_LOOK_STARTED", path("started"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 
     #[test]

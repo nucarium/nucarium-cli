@@ -161,6 +161,14 @@ pub fn stop_all() {
     }
 }
 
+/// Whether [`stop_all`] has stopped everything. What a program said, or how
+/// it ended, may from then on be only what stopping it did.
+pub fn stopped() -> bool {
+    // Held, so that a stop under way is over before this answers.
+    let _started = live();
+    STOPPED.load(Ordering::SeqCst)
+}
+
 /// A child's pipe, read with one eye on the clock. A read waits for bytes
 /// only until the deadline, and from then on the pipe reads as ended.
 ///
