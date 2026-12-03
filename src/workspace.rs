@@ -41,6 +41,23 @@ const AGENTS: &str = "AGENTS.md";
 const MAX_MANIFEST: u64 = 1024 * 1024;
 /// Where the worktrees a session's subagents make go, inside the session.
 pub(crate) const SUBWORKTREES: &str = ".subworktrees";
+/// What an agent or an editor started in a session's folder leaves at its
+/// root: its settings, caches and permissions, and the Finder's
+/// `.DS_Store`. They are the tool's, not the session's work, and nearly
+/// every session ends up holding some, so they are not "files outside its
+/// repos": they keep no session, are not reported, and go with the folder
+/// when it is removed. Each only as a plain file or a plain folder. A link
+/// by one of these names may lead anywhere, and counts like any other
+/// entry.
+pub const SCAFFOLDING: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".gemini",
+    ".vscode",
+    ".mcp.json",
+    ".DS_Store",
+];
 /// A repository's list of the seed files it wants, which it commits.
 const WORKTREE_INCLUDE: &str = ".worktreeinclude";
 /// The most of a `.worktreeinclude` that is read: a list of patterns.
@@ -1999,10 +2016,10 @@ impl Workspace {
 
     /// The entries at a session folder's root that nucleate did not put
     /// there: anything but its manifest, the `AGENTS.md` made from it
-    /// unchanged, `.subworktrees`, and the folders of the repos it lists.
-    /// What is in them is nowhere else, so a session that holds any is not
-    /// saved. `worktrees` is the session's, as [`Workspace::session_worktrees`]
-    /// gave them.
+    /// unchanged, `.subworktrees`, the folders of the repos it lists, and an
+    /// agent's [`SCAFFOLDING`]. What is in them is nowhere else, so a
+    /// session that holds any is not saved. `worktrees` is the session's, as
+    /// [`Workspace::session_worktrees`] gave them.
     pub fn other_files(session: &Path, worktrees: &[(String, RepoInfo)]) -> Vec<String> {
         let manifest = Self::load_manifest(session).ok();
         let ours: Vec<&std::ffi::OsStr> = worktrees
@@ -2031,6 +2048,8 @@ impl Workspace {
                         })
                     }
                     Some(SUBWORKTREES) => dir,
+                    // Never a link: an entry's own type, not what it names.
+                    Some(name) if SCAFFOLDING.contains(&name) => file || dir,
                     _ => dir && ours.contains(&name.as_os_str()),
                 };
                 !known
@@ -2079,17 +2098,20 @@ impl Workspace {
     /// worktree that is not this nucleus's own, keeps the whole session.
     pub fn remove_session_with(&self, session: &Path, force: bool) -> Result<Value> {
         let worktrees = self.session_worktrees(session)?;
-        self.remove_these(session, &worktrees, force)
+        self.remove_these(session, &worktrees, force, &[])
     }
 
     /// As [`Workspace::remove_session_with`], for a session that must still
     /// hold exactly the worktrees `expected` lists, the ones a caller has
-    /// looked at and backed up. If it holds any other, or lacks one, nothing
-    /// is removed.
+    /// looked at and backed up, and exactly the files outside them that
+    /// `other` lists, as [`Workspace::other_files`] named them: those are
+    /// deleted with it. If it holds any other, or lacks one, nothing is
+    /// removed.
     pub fn remove_session_as_listed(
         &self,
         session: &Path,
         expected: &[(String, RepoInfo)],
+        other: &[String],
         force: bool,
     ) -> Result<Value> {
         let worktrees = self.session_worktrees(session)?;
@@ -2099,19 +2121,25 @@ impl Workspace {
         if paths(&worktrees) != paths(expected) {
             bail!("refusing to remove session: its worktrees changed");
         }
-        self.remove_these(session, &worktrees, force)
+        self.remove_these(session, &worktrees, force, other)
     }
 
+    /// Remove a session whose files outside its repos are exactly `other`,
+    /// none for a session that must hold none.
     fn remove_these(
         &self,
         session: &Path,
         worktrees: &[(String, RepoInfo)],
         force: bool,
+        other: &[String],
     ) -> Result<Value> {
         let mut problems = Vec::new();
-        let other = Self::other_files(session, worktrees);
-        if !other.is_empty() {
-            problems.push(format!("it holds other files: {}", other.join(", ")));
+        let found = Self::other_files(session, worktrees);
+        if found != other {
+            match other.is_empty() {
+                true => problems.push(format!("it holds other files: {}", found.join(", "))),
+                false => problems.push("its other files changed".to_string()),
+            }
         }
         for (name, info) in worktrees {
             // All of the session or none of it: one worktree that is not
@@ -2141,6 +2169,8 @@ impl Workspace {
                 let _ = self.git.try_bare(&info.bare, &["worktree", "prune"]);
             }
         }
+        // What is left: its manifest, an agent's scaffolding and the files
+        // `other` named. A link in it is removed, never what it names.
         fs::remove_dir_all(session)?;
         Ok(json!({ "removed_session": session }))
     }
@@ -3112,6 +3142,36 @@ mod tests {
 
         let listed = git_ok(&[&in_bare, "worktree", "list", "--porcelain"]);
         assert!(listed.contains(theirs.to_str().unwrap()), "{listed}");
+    }
+
+    #[test]
+    fn an_agents_scaffolding_at_a_sessions_root_is_no_file_outside_its_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (_, session) = nucleus(&root);
+        for name in [".claude", ".codex", ".cursor", ".gemini", ".vscode"] {
+            fs::create_dir_all(session.join(name).join("inner")).unwrap();
+            fs::write(session.join(name).join("inner/settings.json"), "{}").unwrap();
+        }
+        fs::write(session.join(".mcp.json"), "{}").unwrap();
+        fs::write(session.join(".DS_Store"), "").unwrap();
+        assert_eq!(Workspace::other_files(&session, &[]), Vec::<String>::new());
+
+        // The same names as links are entries like any other, whatever they
+        // lead to, and so is anything else.
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("servers.json"), "{}").unwrap();
+        fs::remove_dir_all(session.join(".claude")).unwrap();
+        symlink(&elsewhere, session.join(".claude")).unwrap();
+        fs::remove_file(session.join(".mcp.json")).unwrap();
+        symlink(elsewhere.join("servers.json"), session.join(".mcp.json")).unwrap();
+        fs::write(session.join("NOTES.md"), "mine\n").unwrap();
+        fs::create_dir_all(session.join(".idea")).unwrap();
+        assert_eq!(
+            Workspace::other_files(&session, &[]),
+            [".claude", ".idea", ".mcp.json", "NOTES.md"]
+        );
     }
 
     #[test]

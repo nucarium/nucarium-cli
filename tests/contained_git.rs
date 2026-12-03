@@ -1484,6 +1484,69 @@ fn clean_up_with_discard_backs_up_inside_and_removes_the_folder() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn clean_up_with_discard_deletes_files_outside_its_repos_inside_and_says_so() {
+    let boxed = boxed();
+    let rig = &boxed.rig;
+    rig.configure_in_container("worktree_actions = true\n");
+    let worktree = rig.session("fix-login");
+    let root = rig.root.join(".worktrees/fix-login");
+    fs::write(worktree.join("notes.txt"), "not committed\n").unwrap();
+    fs::write(root.join("NOTES.md"), "only here\n").unwrap();
+    fs::create_dir_all(root.join(".claude")).unwrap();
+    // Without discard it is kept, for the file outside its repos too.
+    let kept = act_inside(&boxed, &action("fix-login", "clean_up", false), None);
+    assert_eq!(kept["outcome"], "refused");
+    assert_eq!(
+        kept["detail"],
+        "It holds changes not committed in web and files outside its repos."
+    );
+    assert!(root.join("NOTES.md").is_file());
+    let asked = action("fix-login", "clean_up", true);
+    let id = asked["id"].as_str().unwrap().to_string();
+    let result = act_inside(&boxed, &asked, None);
+    assert_eq!(result["outcome"], "done", "{result}");
+    assert_eq!(
+        result["detail"],
+        format!(
+            "Backed up to refs/wip/workspace-fix-login-{id} in web. Deleted 1 file outside its \
+             repos, which had no backup."
+        )
+    );
+    assert!(!root.exists());
+    assert_eq!(boxed.host_git(), Vec::<String>::new());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn files_outside_its_repos_that_change_after_the_backups_keep_it_in_a_container() {
+    let boxed = boxed();
+    let rig = &boxed.rig;
+    rig.configure_in_container("worktree_actions = true\n");
+    rig.session("fix-login");
+    let root = rig.root.join(".worktrees/fix-login");
+    fs::write(root.join("NOTES.md"), "only here\n").unwrap();
+    // Something writes a new file at its root between the backups' call
+    // and the removal's.
+    rig.container_does(
+        "agent-env-client-a",
+        &format!(
+            "case \"$*\" in *--backup-only*) \"$@\"; done=$?; echo late > '{}'; exit $done ;; esac\n\
+             exec \"$@\"",
+            root.join("LATE.md").display()
+        ),
+    );
+    let result = act_inside(&boxed, &action("fix-login", "clean_up", true), None);
+    assert_eq!(result["outcome"], "failed", "{result}");
+    assert_eq!(
+        result["detail"],
+        "It changed while it was looked at, so nothing was done."
+    );
+    assert!(root.join("NOTES.md").is_file());
+    assert!(root.join("LATE.md").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cleanup_removes_inside_what_the_host_decided_could_go() {
     let boxed = boxed();
     let rig = &boxed.rig;

@@ -610,6 +610,29 @@ fn a_file_at_a_folders_root_shows_the_folder_as_not_saved() {
 }
 
 #[test]
+fn an_agents_scaffolding_at_a_folders_root_leaves_it_saved() {
+    let rig = rig();
+    rig.session("fix-login");
+    let folder = rig.root.join(".worktrees/fix-login");
+    fs::create_dir_all(folder.join(".claude")).unwrap();
+    fs::write(folder.join(".claude/settings.local.json"), "{}").unwrap();
+    fs::create_dir_all(folder.join(".vscode")).unwrap();
+    fs::write(folder.join(".mcp.json"), "{}").unwrap();
+    fs::write(folder.join(".DS_Store"), "").unwrap();
+    count(&rig);
+    let taking = common::gate::watch_taking(&["worktrees"]);
+    rig.sign_in(&taking.url);
+    let mut beats = Beats::new(&rig);
+    beats.beat();
+    beats.beat();
+    let said = heartbeats(&taking).pop().unwrap();
+    let repos = &said["environments"][0]["worktrees"][0]["repos"];
+    assert_eq!(repos.as_array().unwrap().len(), 1, "{repos}");
+    assert_eq!(repos[0]["repo"], "web");
+    assert_eq!(repos[0]["uncommitted"], false);
+}
+
+#[test]
 fn a_result_the_box_cannot_read_is_sent_as_lost_and_then_forgotten() {
     let rig = rig();
     let (mock, _) = watch(false);
@@ -838,14 +861,55 @@ mod clean_up {
     }
 
     #[test]
-    fn a_file_at_a_folders_root_is_never_cleaned_up() {
+    fn a_folder_whose_only_extras_are_an_agents_scaffolding_is_cleaned_up_without_discard() {
         let rig = rig();
         rig.session("fix-login");
-        let notes = folder(&rig, "fix-login").join("NOTES.md");
-        fs::write(&notes, "only here\n").unwrap();
+        let root = folder(&rig, "fix-login");
+        for name in [".claude", ".codex", ".cursor", ".gemini", ".vscode"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("settings.json"), "{}").unwrap();
+        }
+        fs::write(root.join(".mcp.json"), "{}").unwrap();
+        fs::write(root.join(".DS_Store"), "").unwrap();
+        let result = act(&rig, action("fix-login", "clean_up", false));
+        assert_eq!(result["outcome"], "done", "{result}");
+        assert_eq!(result["detail"], "Cleaned up.");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn an_agents_scaffolding_that_is_a_link_is_a_file_outside_its_repos() {
+        let rig = rig();
+        rig.session("fix-login");
+        let elsewhere = rig.home.dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("settings.json"), "{}").unwrap();
+        let link = folder(&rig, "fix-login").join(".claude");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
         let result = act(&rig, action("fix-login", "clean_up", false));
         assert_eq!(result["outcome"], "refused");
         assert_eq!(result["detail"], "It holds files outside its repos.");
+        assert!(link.is_symlink());
+    }
+
+    #[test]
+    fn a_file_at_a_folders_root_is_kept_without_discard_and_deleted_with_it() {
+        let rig = rig();
+        rig.session("fix-login");
+        let root = folder(&rig, "fix-login");
+        let notes = root.join("NOTES.md");
+        fs::write(&notes, "only here\n").unwrap();
+        fs::create_dir_all(root.join("scratch")).unwrap();
+        fs::write(root.join("scratch/a.txt"), "only here\n").unwrap();
+        // A link out of the folder goes; what it names does not.
+        let elsewhere = rig.home.dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep.txt"), "not the folder's\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("outside")).unwrap();
+        let result = act(&rig, action("fix-login", "clean_up", false));
+        assert_eq!(result["outcome"], "refused");
+        assert_eq!(result["detail"], "It holds files outside its repos.");
+        assert!(notes.is_file());
         let result = act(
             &rig,
             json!({
@@ -853,12 +917,65 @@ mod clean_up {
                 "kind": "clean_up", "discard": true, "requested_at": rfc3339(SystemTime::now()),
             }),
         );
-        assert_eq!(result["outcome"], "failed");
+        assert_eq!(result["outcome"], "done", "{result}");
         assert_eq!(
             result["detail"],
-            "It holds files outside its repos, which cannot be backed up, so nothing was removed."
+            "Cleaned up. Deleted 3 files outside its repos, which had no backup."
         );
-        assert!(notes.is_file());
+        assert!(!root.exists());
+        assert!(elsewhere.join("keep.txt").is_file());
+        assert!(git(&rig.upstream, &["for-each-ref", "refs/wip"]).is_empty());
+    }
+
+    #[test]
+    fn discard_backs_up_the_repos_and_then_deletes_the_files_outside_them() {
+        let rig = rig();
+        let worktree = rig.session("fix-login");
+        commit(&worktree, "a.txt");
+        fs::write(folder(&rig, "fix-login").join("NOTES.md"), "only here\n").unwrap();
+        let result = act(&rig, action("fix-login", "clean_up", true));
+        assert_eq!(result["outcome"], "done", "{result}");
+        let backup = format!("refs/wip/workspace-fix-login-{ID}");
+        assert_eq!(
+            result["detail"],
+            format!(
+                "Backed up to {backup} in web. Deleted 1 file outside its repos, which had \
+                 no backup."
+            )
+        );
+        assert_eq!(
+            git(&rig.upstream, &["show", &format!("{backup}:a.txt")]),
+            "work"
+        );
+        assert!(!folder(&rig, "fix-login").exists());
+    }
+
+    #[test]
+    fn files_outside_its_repos_that_change_while_it_is_backed_up_keep_it() {
+        let rig = rig();
+        let worktree = rig.session("fix-login");
+        commit(&worktree, "a.txt");
+        let root = folder(&rig, "fix-login");
+        fs::write(root.join("NOTES.md"), "only here\n").unwrap();
+        // GitHub, as it were, takes the backup, and meanwhile something
+        // writes a new file at the folder's root.
+        let late = root.join("LATE.md");
+        common::install_program(
+            &rig.upstream.join(".git/hooks/post-receive"),
+            &format!("#!/bin/sh\necho late > '{}'\n", late.display()),
+        );
+        let result = act(&rig, action("fix-login", "clean_up", true));
+        assert_eq!(result["outcome"], "failed", "{result}");
+        assert_eq!(
+            result["detail"],
+            format!(
+                "Backed up to refs/wip/workspace-fix-login-{ID} in web. It changed while it \
+                 was backed up, so nothing was removed."
+            )
+        );
+        assert!(root.join("NOTES.md").is_file());
+        assert!(late.is_file());
+        assert!(worktree.join("a.txt").is_file());
     }
 
     #[test]

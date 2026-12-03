@@ -987,8 +987,12 @@ fn back_up(
 /// What a Clean up came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Cleaned {
-    /// Removed, after these backups: (repo, ref).
-    Removed { backed_up: Vec<(String, String)> },
+    /// Removed, after these backups: (repo, ref). With discard, `deleted`
+    /// files outside its repos, which had no backup, went with it.
+    Removed {
+        backed_up: Vec<(String, String)>,
+        deleted: usize,
+    },
     /// Kept: what its repos hold that is not on GitHub, and whether it
     /// holds files outside them.
     Holding {
@@ -1105,6 +1109,7 @@ pub(crate) fn clean_up_core(workspace: &Workspace, path: &Path, how: &Cleaning) 
             },
             Some(Ok(_)) => Cleaned::Removed {
                 backed_up: Vec::new(),
+                deleted: 0,
             },
             Some(Err(_)) => Cleaned::Failed {
                 why: Word::NotRemoved,
@@ -1122,15 +1127,9 @@ pub(crate) fn clean_up_core(workspace: &Workspace, path: &Path, how: &Cleaning) 
             other_files: !other.is_empty(),
         };
     };
-    // Files outside its repos are in no repo to back up to: they are not
-    // dropped.
-    if !other.is_empty() {
-        return Cleaned::Failed {
-            why: Word::OtherFiles,
-            repo: None,
-            backed_up: Vec::new(),
-        };
-    }
+    // Files outside its repos are in no repo to back up to: with discard
+    // they are deleted with it, unbacked, and the result says so. Only the
+    // very ones seen here: the folder is looked at again before the removal.
     // How each worktree stands before anything is pushed: what is backed up,
     // and what it is compared with just before anything is removed.
     let mut before = Vec::new();
@@ -1185,8 +1184,9 @@ pub(crate) fn clean_up_core(workspace: &Workspace, path: &Path, how: &Cleaning) 
     }
     let backed_up = pairs(&full);
     // Looked at once more just before the removal. A session that came
-    // back to it, a repo added or gone, or a commit or a change made since
-    // the backup, and nothing is removed.
+    // back to it, a repo added or gone, a commit or a change made since
+    // the backup, or a file outside its repos added or gone since the
+    // action started, and nothing is removed.
     let changed = (how.in_use)()
         || worktrees_of(workspace, path).map_or(true, |now| {
             now.len() != worktrees.len()
@@ -1197,7 +1197,10 @@ pub(crate) fn clean_up_core(workspace: &Workspace, path: &Path, how: &Cleaning) 
                                 .map_or(true, |now| &now != seen)
                     },
                 )
-        });
+        })
+        || workspace
+            .session_worktrees(path)
+            .map_or(true, |now| Workspace::other_files(path, &now) != other);
     if changed {
         return Cleaned::Failed {
             why: Word::Changed,
@@ -1208,10 +1211,13 @@ pub(crate) fn clean_up_core(workspace: &Workspace, path: &Path, how: &Cleaning) 
     (how.noted)(&full);
     match how
         .committing
-        .within(|| workspace.remove_session_as_listed(path, &as_listed, true))
+        .within(|| workspace.remove_session_as_listed(path, &as_listed, &other, true))
     {
         None => Cleaned::NotStarted { backed_up },
-        Some(Ok(_)) => Cleaned::Removed { backed_up },
+        Some(Ok(_)) => Cleaned::Removed {
+            backed_up,
+            deleted: other.len(),
+        },
         Some(Err(_)) => Cleaned::Failed {
             why: Word::NotRemoved,
             repo: None,
@@ -1226,6 +1232,16 @@ pub(crate) fn pairs(backed: &[Backed]) -> Vec<(String, String)> {
         .iter()
         .map(|one| (one.name.clone(), one.reference.clone()))
         .collect()
+}
+
+/// What a Clean up with discard says of the files outside its repos it
+/// deleted: a count, and that there was no backup of them.
+fn deleted_unbacked(count: usize) -> String {
+    let files = match count {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
+    };
+    format!("Deleted {files} outside its repos, which had no backup.")
 }
 
 /// What a Clean up came to, as one result. With `network`, a backup the
@@ -1246,10 +1262,28 @@ fn cleaned_ended(cleaned: &Cleaned, network: bool) -> Ended {
         false => format!("{} ", backed(backed_up)),
     };
     match cleaned {
-        Cleaned::Removed { backed_up } if backed_up.is_empty() => {
-            ended(Outcome::Done, "Cleaned up.")
+        Cleaned::Removed {
+            backed_up,
+            deleted: 0,
+        } if backed_up.is_empty() => ended(Outcome::Done, "Cleaned up."),
+        Cleaned::Removed {
+            backed_up,
+            deleted: 0,
+        } => ended(Outcome::Done, backed(backed_up)),
+        Cleaned::Removed { backed_up, deleted } if backed_up.is_empty() => ended(
+            Outcome::Done,
+            format!("Cleaned up. {}", deleted_unbacked(*deleted)),
+        ),
+        Cleaned::Removed { backed_up, deleted } => {
+            let repos = backed_up.len();
+            let gone = deleted_unbacked(*deleted);
+            ended(
+                Outcome::Done,
+                fit(format!("{} {gone}", backed(backed_up)), || {
+                    format!("Backed up {repos} repos to GitHub. {gone}")
+                }),
+            )
         }
-        Cleaned::Removed { backed_up } => ended(Outcome::Done, backed(backed_up)),
         Cleaned::Holding {
             holding,
             other_files,
@@ -1314,9 +1348,6 @@ fn cleaned_ended(cleaned: &Cleaned, network: bool) -> Ended {
                     "{before}The backup of {name} could not be pushed, as the environment's \
                      network does not reach GitHub, so nothing was removed."
                 ),
-                Word::OtherFiles => "It holds files outside its repos, which cannot be backed up, \
-                                     so nothing was removed."
-                    .to_string(),
                 Word::BadBranch => format!(
                     "{before}The backup of {name} could not be made, as its branch has a name \
                      that cannot be used, so nothing was removed."
@@ -1627,8 +1658,9 @@ impl Cleaned {
             all
         };
         match self {
-            Cleaned::Removed { backed_up } => Cleaned::Removed {
+            Cleaned::Removed { backed_up, deleted } => Cleaned::Removed {
                 backed_up: join(backed_up),
+                deleted,
             },
             Cleaned::Failed {
                 why,
@@ -1659,7 +1691,10 @@ fn cleaned_of(removal: &repos::answer::Removal) -> Cleaned {
         .map(|backup| (backup.repo.clone(), backup.reference.clone()))
         .collect();
     match removal.outcome {
-        Came::Removed | Came::Gone => Cleaned::Removed { backed_up },
+        Came::Removed | Came::Gone => Cleaned::Removed {
+            backed_up,
+            deleted: removal.deleted as usize,
+        },
         Came::Started => Cleaned::Unknown { backed_up },
         Came::BackedUp => Cleaned::BackedUp {
             backed_up: removal
@@ -1855,6 +1890,43 @@ mod tests {
         assert_eq!(commits(3), "3 commits");
         let long = "x".repeat(400);
         assert_eq!(fit(long, || "short".to_string()), "short");
+    }
+
+    #[test]
+    fn files_deleted_without_a_backup_are_said_so_and_stay_short() {
+        let removed =
+            |backed_up: Vec<(String, String)>, deleted| Cleaned::Removed { backed_up, deleted };
+        let said = cleaned_ended(&removed(Vec::new(), 3), false);
+        assert_eq!(said.outcome, Outcome::Done);
+        assert_eq!(
+            said.detail,
+            "Cleaned up. Deleted 3 files outside its repos, which had no backup."
+        );
+        assert_eq!(
+            cleaned_ended(&removed(Vec::new(), 1), false).detail,
+            "Cleaned up. Deleted 1 file outside its repos, which had no backup."
+        );
+        assert_eq!(
+            cleaned_ended(&removed(Vec::new(), 0), false).detail,
+            "Cleaned up."
+        );
+        let backup = ("web".to_string(), "refs/wip/workspace-a-wta_x".to_string());
+        assert_eq!(
+            cleaned_ended(&removed(vec![backup], 2), true).detail,
+            "Backed up to refs/wip/workspace-a-wta_x in web. Deleted 2 files outside its \
+             repos, which had no backup."
+        );
+        // Backups too many to name are counted, and the deletion still said.
+        let many: Vec<(String, String)> = (0..12)
+            .map(|n| (format!("repo-{n}"), format!("refs/wip/workspace-{n}-wta_x")))
+            .collect();
+        let detail = cleaned_ended(&removed(many, 4), false).detail;
+        assert_eq!(
+            detail,
+            "Backed up 12 repos to GitHub. Deleted 4 files outside its repos, which had no \
+             backup."
+        );
+        assert!(detail.encode_utf16().count() <= MAX_DETAIL);
     }
 
     #[test]

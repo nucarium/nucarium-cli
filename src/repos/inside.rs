@@ -1097,6 +1097,7 @@ fn remove_one(
         repo: None,
         holding: Vec::new(),
         other_files: false,
+        deleted: 0,
         backed_up: Vec::new(),
     };
     let (session, path) = match session_folder(environment, name) {
@@ -1201,8 +1202,9 @@ fn remove_one(
             backed_up: backups(&backed_up),
             ..came(Outcome::BackedUp, None)
         },
-        Cleaned::Removed { backed_up } => Removal {
+        Cleaned::Removed { backed_up, deleted } => Removal {
             backed_up: named(backed_up),
+            deleted: u32::try_from(deleted).unwrap_or(MAX_COUNT).min(MAX_COUNT),
             ..came(Outcome::Removed, None)
         },
         Cleaned::Holding {

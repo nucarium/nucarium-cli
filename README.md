@@ -199,10 +199,15 @@ then recognised from GitHub, even when its tip is an earlier commit of the
 pull request than the last. A worktree a subagent made inside a session, under
 its `.subworktrees/`, counts as one of the session's repos. Anything else at a
 session's root, a file or a folder nucleate did not put there, is unsaved
-too, and keeps the session. A worktree counts as the session's only when it
-is a folder directly in it (or in its `.subworktrees/`), not a link, and the
-nucleus's repo has it registered at that path: a manifest that names a folder
-anywhere else keeps the session rather than reach outside it.
+too, and keeps the session. The exception is what an agent or an editor
+started in it leaves there: `.claude/`, `.codex/`, `.cursor/`, `.gemini/`,
+`.vscode/`, `.mcp.json` and `.DS_Store`, each as a plain file or folder and
+never as a link. These keep no session, are not reported, and go with the
+session when `remove-session`, `cleanup` or Watch's Clean up removes it. A worktree
+counts as the session's only when it is a folder directly in it (or in its
+`.subworktrees/`), not a link, and the nucleus's repo has it registered at
+that path: a manifest that names a folder anywhere else keeps the session
+rather than reach outside it.
 
 ## Configuration
 
@@ -1121,10 +1126,12 @@ open one whose head it is. GitHub is asked about a commit at most once an
 hour, never again once it was merged, and not at all about one on the
 default branch or one ahead of its own upstream. A folder that holds
 anything else at its root, a file or a folder nucleate did not put there, is
-listed with one more entry under its own name, with changes not committed. A
-folder one of whose repos cannot be read, or whose repos have no name Watch
-takes, is left out. A branch is sent blank when it is over 255 UTF-16 units
-or holds a character JavaScript's `\s` matches, or a control character.
+listed with one more entry under its own name, with changes not committed;
+an agent's own files there (see [What counts as
+unsaved](#what-counts-as-unsaved)) do not count. A folder one of whose
+repos cannot be read, or whose repos have no name Watch takes, is left out.
+A branch is sent blank when it is over 255 UTF-16 units or holds a
+character JavaScript's `\s` matches, or a control character.
 A heartbeat is kept under 768 KiB by leaving folders out of it, saved ones
 before unsaved ones and the longest unchanged first.
 
@@ -1152,17 +1159,22 @@ cannot read its record of earlier actions."
 - **Clean up** is refused while the folder is in use or belongs to a driver.
   A folder with nothing unsaved is removed as `nucleate remove-session` does.
   One with unsaved work, or with files at its root outside its repos, is
-  refused, unless Watch asked to discard it. Files outside its repos are
-  never discarded: such a folder fails, and nothing is removed. Otherwise
-  the unsaved work of each repo is pushed first to a ref of the action's
-  own, `refs/wip/<branch>-<action id>`, that nothing else writes,
-  uncommitted changes as a commit on no branch. If any backup fails, or a
-  repo holds another git repository that a commit cannot hold, nothing is
-  removed. Just before the removal the folder is looked at again, and if a
-  session came back to it, a repo was added or went, or anything was
-  committed or changed since the backup, nothing is removed either, and the
-  removal itself goes ahead only for the very worktrees that were backed up. A
-  folder already gone is done.
+  refused, unless Watch asked to discard it. With discard, the unsaved work
+  of each repo is pushed first to a ref of the action's own,
+  `refs/wip/<branch>-<action id>`, that nothing else writes, uncommitted
+  changes as a commit on no branch. If any backup fails, or a repo holds
+  another git repository that a commit cannot hold, nothing is removed.
+  Files outside its repos are in no repo, so they have no backup: with
+  discard they are deleted with the folder, and the result says how many,
+  "Cleaned up. Deleted 3 files outside its repos, which had no backup.",
+  counting each file or folder at the root as one. A link among them is
+  removed, never what it leads to, and nothing outside the folder is
+  touched. Just before the removal the folder is looked at again, and if a
+  session came back to it, a repo was added or went, anything was committed
+  or changed since the backup, or a file outside its repos was added or went
+  since the action started, nothing is removed either, and the removal
+  itself goes ahead only for the very worktrees that were backed up and the
+  very files that were counted. A folder already gone is done.
 
 Both run only on a box whose config sets `worktree_actions = true`. Without
 it every action is refused with "Actions are off on this box." and nothing
@@ -1491,7 +1503,7 @@ it tells you the machine has gone dark.
 | Job | Default | What it does |
 |---|---|---|
 | `refresh` | hourly | `nucleate refresh` for each environment: fetch every bare repo and drop branches deleted upstream. |
-| `cleanup` | weekly | Removes a whole session, never one repo out of it, and only when all of these hold: its agent session has ended; no process has a working directory inside it; its last commit and its last agent event are older than `cleanup_min_age`, unless every worktree in it, its subagents' included, holds nothing beyond the default branch or has its `HEAD` in a merged pull request, and one was merged; and every repo in it, and every worktree its subagents made, passes `nucleate`'s unsaved-work rule. Also prunes stale worktree records. |
+| `cleanup` | weekly | Removes a whole session, never one repo out of it, and only when all of these hold: its agent session has ended; no process has a working directory inside it; its last commit and its last agent event are older than `cleanup_min_age`, unless every worktree in it, its subagents' included, holds nothing beyond the default branch or has its `HEAD` in a merged pull request, and one was merged; and every repo in it, and every worktree its subagents made, passes `nucleate`'s unsaved-work rule, with nothing else at its root but an agent's own files (see [What counts as unsaved](#what-counts-as-unsaved)), which go with it. Also prunes stale worktree records. |
 | `snapshot` | hourly | For each worktree with uncommitted work: commits its state, without touching the index or the branch, and pushes that commit to `refs/wip/<branch>` on the remote, with slashes in the branch name replaced by hyphens. Ignored files are not captured. A worktree with a file changed in the last two minutes is skipped, and so is one whose state was already pushed. |
 
 Whether a process is inside a session is read from `/proc`, so `cleanup`
