@@ -59,6 +59,10 @@ enum Command {
     },
     /// Remove a whole session; refuses if any repo in it holds unsaved work.
     RemoveSession { session: Option<String> },
+    /// Keep every session's folder for the next few minutes. Run it before
+    /// stopping an agent server, so its sessions find their folders when
+    /// they come back.
+    KeepSessions,
     /// Claude Code WorktreeCreate hook (reads the event on stdin).
     HookCreate { repos: Vec<String> },
     /// Claude Code WorktreeRemove hook (reads the event on stdin).
@@ -202,6 +206,7 @@ fn run(cli: Cli) -> Result<u8> {
         Command::RemoveSession { session: given } => {
             print(&workspace.remove_session(&session(given)?)?)?;
         }
+        Command::KeepSessions => workspace.keep_sessions()?,
         Command::HookCreate { repos } => println!("{}", workspace.hook_create(repos)?.display()),
         Command::HookRemove => workspace.hook_remove()?,
         Command::Mcp => mcp::serve(&workspace)?,
